@@ -824,6 +824,8 @@ if (-not $ScriptDir -or -not (Test-Path "$ScriptDir\core\agent.py")) {
         "core/agent.py",
         "core/agent_harness.py",
         "core/code_cache.py",
+        "core/codex_adapter.py",
+        "core/codex_transport.py",
         "core/device.py",
         "core/domain.py",
         "core/hooks.py",
@@ -837,6 +839,7 @@ if (-not $ScriptDir -or -not (Test-Path "$ScriptDir\core\agent.py")) {
         "core/server.py",
         "core/subagents.py",
         "core/termux.py",
+        "core/tool_catalog.py",
         "core/triggers.py",
         "core/updater.py",
         "core/version.py",
@@ -1313,7 +1316,7 @@ Start-Process $pyExeOnly -ArgumentList "-u -m core.agent" -WorkingDirectory $Scr
 if ($Pair) {
     Push-Location $ScriptDir
     try {
-        & $pyExeOnly -u -m core.onboarding status --config-dir $ConfigDir
+        & $pyExeOnly -u -m core.onboarding status --verify-install --config-dir $ConfigDir
         if ($LASTEXITCODE -ne 0) { exit 1 }
     } finally { Pop-Location }
     Write-Host "ChatGPT: add a separate connector for this device; choose No authentication."

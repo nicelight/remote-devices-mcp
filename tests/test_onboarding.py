@@ -108,3 +108,26 @@ def test_reinstall_retains_identity_gateway_and_custom_settings(tmp_path, monkey
     assert (tmp_path / 'agent.env').read_text() == original
     assert ob.main(['pair', '--config-dir', str(tmp_path), '--gateway', 'https://different.example', '--no-browser']) == 1
     assert (tmp_path / 'agent.env').read_text() == original
+
+
+def test_link_refuses_rotated_connector_even_when_device_token_works(tmp_path, monkeypatch, capsys):
+    ob.save_config(tmp_path, {'MESH_PUBLIC_URL': 'https://gw.example', 'MESH_USER': 'host',
+                             'MESH_TOKEN': 'test-device', 'MESH_LINK_KEY': 'lk_stale'})
+
+    def request(base, path, **kwargs):
+        assert path == '/mcp?user=host&token=lk_stale' and 'Authorization' not in kwargs['headers']
+        raise ob.OnboardingError('Unauthorized', 401)
+
+    monkeypatch.setattr(ob, 'request_json', request)
+    assert ob.main(['link', '--config-dir', str(tmp_path)]) == 1
+    output = capsys.readouterr()
+    assert '/account' in output.err
+    assert 'lk_stale' not in output.out + output.err
+
+
+def test_verify_install_rejects_reachable_wrong_version(monkeypatch):
+    config = {'MESH_USER': 'test', 'MESH_LINK_KEY': 'lk_test'}
+    monkeypatch.setattr(ob, 'request_json', lambda *a, **kw: {
+        'result': {'content': [{'text': '[NODE REACHABLE]\nnode_version: wrong'}]}})
+    with pytest.raises(ob.OnboardingError, match='installed version'):
+        ob.verify_device('https://gw.example', config, timeout=0, connector=True, expected_version='new')

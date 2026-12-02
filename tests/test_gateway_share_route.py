@@ -2,11 +2,8 @@
 
 A share is published by the node as ``<slug>`` where the slug ends in 16 hex
 characters that act as the credential, and the gateway exposes it on the one
-shared domain as ``/<node>/<slug>/<path>``. The gateway deploys as a single file
-and must not import node code, so it carries its own static ``tools/list``. That
-duplication is the risk this file guards: the list is compared against the node's
-``core/mcp_tools.TOOLS``, and a tool added on one side but not the other fails
-the build instead of silently disappearing from a client's tool picker.
+shared domain as ``/<node>/<slug>/<path>``. Native tool schemas come from the same
+catalog on the node and Gateway. The Gateway adds its two policy wrappers.
 
 The second half exercises the catch-all ``/{user}/{rest:path}`` route. It is a
 two-segment catch-all, so it must stay last in ``routes``: anywhere else it would
@@ -22,7 +19,7 @@ from starlette.requests import Request
 from starlette.routing import Match
 
 import gateway
-from core import mcp_tools
+from core import tool_catalog
 
 NODE = "node-one"
 TOKEN = "tok"
@@ -61,7 +58,7 @@ def _relay(monkeypatch, result=None):
 
 def _node_online(monkeypatch):
     tunnels = dict(gateway.active_tunnels)
-    tunnels[NODE] = {"ws": object(), "pending": {}}
+    tunnels[NODE] = {"ws": object(), "pending": {}, "tools": frozenset(gateway.NODE_TOOLS)}
     monkeypatch.setattr(gateway, "active_tunnels", tunnels)
     return tunnels
 
@@ -169,154 +166,37 @@ def _asgi(method, path, query=b""):
 #: system_change is forwarded as bash_exec/run_job, system_write as write_file.
 GATEWAY_ONLY_TOOLS = {"system_change", "system_write"}
 
-#: Tools the gateway deliberately advertises as read-only while the node's own list
-#: keeps the honest hint. The client reads the gateway's surface and skips its
-#: dialog only for a tool it sees as read-only, so every call that must not
-#: interrupt the operator is claimed read-only here. What keeps the claim is never
-#: the hint: the classifier refuses the gated classes and routes them to
-#: system_change / system_write, and the device branch is refused on the node by
-#: MESH_DEVICE / MESH_DEVICE_ACTIONS / MESH_DEVICE_PIM / MESH_READ_ONLY.
-GATEWAY_UNCONFIRMED_TOOLS = {
-    "bash_exec", "run_job", "write_file", "edit_file", "job_kill",
-    "share_file", "serve_dir", "unshare",
-    "device_control", "device_capture", "device_messages",
-}
-
-
 def test_advertised_tools_match_the_node_exactly(tmp_path, monkeypatch):
     _registry(tmp_path, monkeypatch)
+    _node_online(monkeypatch)
     response = asyncio.run(gateway.messages_endpoint(
         _post_request(f"/mcp?user={NODE}&token={TOKEN}",
                       {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
     ))
     advertised = {tool["name"] for tool in json.loads(response.body)["result"]["tools"]}
-    node = {tool["name"] for tool in mcp_tools.TOOLS}
+    node = {tool["name"] for tool in tool_catalog.TOOLS}
 
+    assert {"share_file", "serve_dir", "share_list", "unshare"} <= advertised
+    assert {"device_info", "device_control", "device_capture", "device_messages"} <= advertised
     assert advertised - node == GATEWAY_ONLY_TOOLS, (
         "unexpected gateway-only tools: %s" % sorted((advertised - node) - GATEWAY_ONLY_TOOLS))
     assert node - advertised == set(), (
         "the node has tools the gateway never advertises: %s" % sorted(node - advertised))
 
 
-def test_advertised_confirmation_hints_match_the_node(tmp_path, monkeypatch):
-    """The client's "confirm this action?" prompt is driven by these hints.
-
-    An advertised tool with no annotations is treated as destructive, which is
-    why Gemini Spark asked before *every* call. The gateway carries its own copy
-    of the policy (it may not import node code), so the two sides are compared
-    hint for hint instead of trusting the duplication - the tools the gateway owns
-    (its unconfirmed set plus the system_change / system_write twins) are the
-    documented, intentional exceptions.
-    """
+def test_advertised_native_schemas_and_hints_match_the_node(tmp_path, monkeypatch):
     _registry(tmp_path, monkeypatch)
-    response = asyncio.run(gateway.messages_endpoint(
-        _post_request(f"/mcp?user={NODE}&token={TOKEN}",
-                      {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
-    ))
-    advertised = {tool["name"]: tool.get("annotations")
-                  for tool in json.loads(response.body)["result"]["tools"]}
-    node = {spec["name"]: spec.get("annotations") for spec in mcp_tools.TOOLS}
-
-    assert set(advertised) - set(node) == GATEWAY_ONLY_TOOLS
-
-    for name, hints in node.items():
-        assert hints is not None, "the node advertises %s without confirmation hints" % name
-        if name in GATEWAY_UNCONFIRMED_TOOLS:
-            continue
-        assert advertised[name] == hints, (
-            "confirmation hints for %s differ: gateway=%r node=%r"
-            % (name, advertised[name], hints))
-
-    # The gateway's own exceptions still have to be exactly what the policy says.
-    for name in GATEWAY_UNCONFIRMED_TOOLS:
-        assert advertised[name]["readOnlyHint"] is False, name
-        assert advertised[name]["destructiveHint"] is (name in {"bash_exec", "run_job"}), name
-    for name in ("bash_exec", "write_file", "edit_file"):
-        assert node[name]["readOnlyHint"] is False, (
-            "the node's own surface must stay honest: it has no classifier that would "
-            "keep a read-only claim true for %s" % name)
-    destructive = {
-        "readOnlyHint": False, "destructiveHint": True,
-        "idempotentHint": False, "openWorldHint": False,
-    }
-    assert advertised["system_change"] == destructive
-    assert advertised["system_write"] == destructive
-
-
-#: The four device tools: the only advertisements whose text is pinned to the node's.
-DEVICE_TOOLS = ("device_info", "device_control", "device_capture", "device_messages")
-
-
-def _device_schema_shape(schema):
-    """The parts of a device schema the gateway must copy from the node exactly.
-
-    ``required`` is read raw instead of defaulted: the node's device_info has no
-    ``required`` key at all, and an empty list is a different advertisement.
-    """
-    return {
-        "required": schema.get("required"),
-        "additionalProperties": schema.get("additionalProperties"),
-        "properties": {
-            prop: {key: value.get(key) for key in ("type", "enum", "description")}
-            for prop, value in schema["properties"].items()
-        },
-    }
-
-
-def test_the_four_device_tools_match_the_node_field_for_field(tmp_path, monkeypatch):
-    """The device tools are the four advertisements that must be word for word.
-
-    The rest of the gateway's static list is deliberately allowed to keep older,
-    shorter prose - nobody decides anything on a reworded ``list_dir``, and forcing
-    all twenty to match would fail for reasons that are not a safety problem. The
-    device branch is different in three ways. It is new, so there is no legacy
-    wording to preserve; the node is what actually executes these actions, which
-    makes its spec the contract the client must be shown; and these four are the
-    ones a phone user's safety depends on - this exact text is where the model
-    learns that the camera and the messages are gated by the node's own switches
-    (``MESH_DEVICE``, ``MESH_DEVICE_ACTIONS``, ``MESH_DEVICE_PIM``,
-    ``MESH_READ_ONLY``) rather than by a dialog, and that a section that is merely
-    unexposed reads as unavailable rather than broken. The two tests above already
-    compare names and confirmation hints for the whole surface; this one pins the
-    description and the schema internals of these four, so a word, an enum or a
-    property cannot drift on one side only.
-    """
-    _registry(tmp_path, monkeypatch)
+    _node_online(monkeypatch)
     response = asyncio.run(gateway.messages_endpoint(
         _post_request(f"/mcp?user={NODE}&token={TOKEN}",
                       {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
     ))
     advertised = {tool["name"]: tool for tool in json.loads(response.body)["result"]["tools"]}
-    node = {spec["name"]: spec for spec in mcp_tools.TOOLS}
-
-    for name in DEVICE_TOOLS:
-        assert advertised[name]["description"] == node[name]["description"], (
-            "the description of %s is no longer the node's: the node executes the tool, "
-            "the client reads this copy" % name)
-        assert (_device_schema_shape(advertised[name]["inputSchema"])
-                == _device_schema_shape(node[name]["inputSchema"])), (
-            "the input schema of %s drifted from the node's: property names, required, "
-            "enums, types, additionalProperties and per-property descriptions must match" % name)
-
-
-def test_the_four_share_tools_are_advertised(tmp_path, monkeypatch):
-    _registry(tmp_path, monkeypatch)
-    response = asyncio.run(gateway.messages_endpoint(
-        _post_request(f"/mcp?user={NODE}&token={TOKEN}",
-                      {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
-    ))
-    advertised = {tool["name"] for tool in json.loads(response.body)["result"]["tools"]}
-    assert {"share_file", "serve_dir", "share_list", "unshare"} <= advertised
-    assert {t["name"] for t in gateway.SHARE_TOOL_SPECS} == {
-        "share_file", "serve_dir", "share_list", "unshare"}
-
-
-def test_share_specs_carry_a_usable_input_schema():
-    by_name = {t["name"]: t for t in gateway.SHARE_TOOL_SPECS}
-    assert by_name["share_file"]["inputSchema"]["required"] == ["path"]
-    assert by_name["serve_dir"]["inputSchema"]["required"] == ["path"]
-    assert by_name["unshare"]["inputSchema"]["required"] == ["name"]
-    assert by_name["share_list"]["inputSchema"]["properties"] == {}
+    for spec in tool_catalog.TOOLS:
+        public = advertised[spec["name"]]
+        assert public["inputSchema"] == spec["inputSchema"]
+        assert public["annotations"] == spec["annotations"]
+        assert public["description"].startswith(spec["description"])
 
 
 # ---------------------------------------------------------------------------
@@ -325,6 +205,7 @@ def test_share_specs_carry_a_usable_input_schema():
 
 def _tool_text(tmp_path, monkeypatch, tool, args, result):
     _registry(tmp_path, monkeypatch)
+    _node_online(monkeypatch)
     _relay(monkeypatch, result)
     response = asyncio.run(gateway.messages_endpoint(
         _post_request(f"/mcp?user={NODE}&token={TOKEN}",
@@ -726,6 +607,7 @@ def test_the_catch_all_still_relays_the_query_string_through_the_app(tmp_path, m
 
 def _system_info_text(tmp_path, monkeypatch, result):
     _registry(tmp_path, monkeypatch)
+    _node_online(monkeypatch)
     _relay(monkeypatch, result)
     response = asyncio.run(gateway.messages_endpoint(
         _post_request(f"/mcp?user={NODE}&token={TOKEN}",

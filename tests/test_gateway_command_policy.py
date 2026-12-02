@@ -29,6 +29,9 @@ def _registry(tmp_path, monkeypatch, users=(NODE,)):
     path = tmp_path / "registry.json"
     path.write_text(json.dumps({u: {"token": TOKEN} for u in users}))
     monkeypatch.setattr(gateway, "REGISTRY_PATH", str(path))
+    monkeypatch.setattr(gateway, "active_tunnels", {
+        node: {"ws": object(), "pending": {}, "tools": frozenset(gateway.NODE_TOOLS)} for node in users
+    })
     return path
 
 

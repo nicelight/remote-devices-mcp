@@ -954,15 +954,15 @@ if [ ! -f "$SCRIPT_DIR/core/agent.py" ]; then
     BOOTSTRAP_STAGE="$(mktemp -d "$BOOTSTRAP_DIR/.download.XXXXXX")"
     mkdir -p "$BOOTSTRAP_STAGE/core" "$BOOTSTRAP_STAGE/skills"
     downloaded_files=0
-    for f in core/__init__.py core/agent.py core/agent_harness.py core/code_cache.py \
+    for f in core/__init__.py core/agent.py core/agent_harness.py core/code_cache.py core/codex_adapter.py core/codex_transport.py \
              core/device.py core/domain.py core/hooks.py core/mcp_tools.py core/paths.py \
              core/policies.py core/rekey.py core/onboarding.py \
-             core/redact.py core/schemas.py core/server.py core/subagents.py core/termux.py \
+             core/redact.py core/schemas.py core/server.py core/subagents.py core/termux.py core/tool_catalog.py \
              core/triggers.py core/updater.py core/version.py core/vitals.py core/web_share.py \
              skills/orchestrator.md; do
         bootstrap_tmp="$BOOTSTRAP_STAGE/${f}.part"
         downloaded_files=$((downloaded_files + 1))
-        if run_busy "Загрузка / Download ${downloaded_files}/23: ${f}" \
+        if run_busy "Загрузка / Download ${downloaded_files}: ${f}" \
             curl -fSL --connect-timeout 10 --max-time 60 --silent --show-error "https://${GATEWAY}/${f}" -o "$bootstrap_tmp"; then
             mv "$bootstrap_tmp" "$BOOTSTRAP_STAGE/${f}"
         else
@@ -2086,11 +2086,13 @@ RestartSec=5
 [Install]
 WantedBy=default.target
 EOF
-    systemctl --user daemon-reload 2>/dev/null || true
-    systemctl --user enable --now rhm-agent.service 2>/dev/null || {
+    if systemctl --user daemon-reload 2>/dev/null; then
+        systemctl --user enable rhm-agent.service || exit 1
+        systemctl --user restart rhm-agent.service || exit 1
+    else
         pkill -f "core.agent" 2>/dev/null || true
         nohup $PYTHON_BIN -m core.agent > "$CONFIG_DIR/agent.log" 2>&1 &
-    }
+    fi
     loginctl enable-linger "$USER" 2>/dev/null || true
 fi
 
@@ -2105,7 +2107,7 @@ MCP_URL="$(node_sse_url "$ASSIGNED_USER" "${ASSIGNED_LINK:-$ASSIGNED_TOKEN}")"
 # A connector is ready only after a real command has reached this device.
 if [ "$PAIR" = true ]; then
     progress_stage "Проверка реальной связи с устройством / Verifying real device connection"
-    (cd "$SCRIPT_DIR" && "$PYTHON_BIN" -u -m core.onboarding status --config-dir "$CONFIG_DIR") || exit 1
+    (cd "$SCRIPT_DIR" && "$PYTHON_BIN" -u -m core.onboarding status --verify-install --config-dir "$CONFIG_DIR") || exit 1
     MCP_URL="https://${GATEWAY}/mcp?user=${ASSIGNED_USER}&token=${ASSIGNED_LINK}"
     echo "ChatGPT: add a separate MCP connector for this device; choose No authentication."
 fi

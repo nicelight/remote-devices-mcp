@@ -23,6 +23,7 @@ from starlette.responses import JSONResponse, Response, StreamingResponse, Redir
 from starlette.routing import Route, WebSocketRoute
 from starlette.websockets import WebSocket, WebSocketDisconnect
 import uvicorn
+from core.tool_catalog import CODEX_MUTATIONS, TOOLS, TOOL_ANNOTATIONS, TUNNEL_CALL_TIMEOUT
 from gateway_identity import OwnerAuth, page, escape, fields, form_fields
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -58,8 +59,7 @@ for _log_name in ("uvicorn.access", "uvicorn.error", "gateway"):
 REGISTRY_PATH = os.environ.get("MESH_REGISTRY_PATH", "/etc/remote-harness-mcp/registry.json")
 #: Registry location from before the rename. A gateway deployed earlier keeps its
 #: node registrations there, so an existing install is read and written in place
-#: instead of starting from an empty registry (gateway.py is deployed standalone,
-#: so this stays a local fallback rather than importing core.paths).
+#: instead of starting from an empty registry.
 LEGACY_REGISTRY_PATH = "/etc/antigravity-mesh/registry.json"
 if not os.environ.get("MESH_REGISTRY_PATH") and not os.path.exists(REGISTRY_PATH) and os.path.exists(LEGACY_REGISTRY_PATH):
     REGISTRY_PATH = LEGACY_REGISTRY_PATH
@@ -543,40 +543,29 @@ def verify_token(request: Request) -> tuple[bool, str, str]:
     return True, "ok", user
 
 def get_skill(user: str, host: str) -> str:
-    return f"""# 🌐 Remote Harness MCP — Node Orchestrator ({user})
+    return (
+        f"Target Node: {user} (shared gateway {PUBLIC_HOST}). "
+        f"Endpoint: {PUBLIC_BASE_URL}/mcp?user={user}\n"
+        "For device administration, use the tools advertised for this node. "
+        "Check mesh_status for the actual node identity and hostname. Use observed paths, "
+        "and check tool errors and exit codes before reporting results. "
+        "On phones use the advertised device tools for device actions.\n"
+        "For any task in a Codex session, execution belongs to the selected Codex App Server. "
+        "Use codex_sessions to identify the node, instance and thread; ask if ambiguous. "
+        "If codex_send is advertised, send a requested task immediately to the selected live session with it. "
+        "If only observation tools are available, explain that the session is read-only. "
+        "Once codex_send returns the accepted turn ID, tell the user you are continuing in the open "
+        "session on the remote device (or that the saved session was restored, if indicated). Use codex_status "
+        "for progress, approvals and results. Steer or interrupt only the selected active turn. "
+        "If the user says the session is open and its owner is inaccessible, report this and stop. "
+        "If only history is visible and the client state is unknown, ask whether the user closed it "
+        "and wants to restore it. If Codex tools are unavailable, explain and stop. "
+        "Never substitute shell commands, file tools, a new session or another node for Codex."
+    )
 
-Target Node: {user} (shared gateway {PUBLIC_HOST})
-Endpoint: {PUBLIC_BASE_URL}/sse?user={user}&token=<your_token>
-Mode: Secure Cloud Gateway + Reverse Tunnel (one shared domain for every node)
-
-MANDATORY GROUNDING & EXECUTION DIRECTIVES:
-1. You are connected directly to the user's execution node '{user}' via Remote Harness MCP tools.
-2. STRICT ZERO-HALLUCINATION POLICY:
-   - You DO NOT know local directory structure, file names, or environment state in advance.
-   - NEVER invent file paths, guess folder contents, or claim a directory is empty without checking.
-   - You MUST call `list_dir` or `bash_exec` (e.g. `pwd`, `ls -la`) to inspect the real filesystem first.
-3. DIRECT EXECUTION:
-   - Always execute operations directly via MCP tools (`list_dir`, `read_file`, `bash_exec`, `system_vitals`).
-   - Never ask the user to run shell commands manually.
-4. Always verify return codes and stdout/stderr before reporting results.
-"""
 
 async def call_remote_tool(user: str, name: str, args: dict) -> dict:
     tunnel = active_tunnels.get(user)
-    if not tunnel or not tunnel.get("ws"):
-        # The agent reconnects within ~2s of a dropped link (VPN flap, network
-        # change, service restart), so give it a moment instead of reporting the
-        # node as offline immediately. A missing agent is then a rare answer.
-        #
-        # A host reboot is NOT a flap, though: the agent stays away for minutes,
-        # while the client's own frontend gives a tool call roughly 30 s. Waiting
-        # 8 s only made the eventual failure arrive later. 4 x 0.5 s covers a real
-        # reconnect and keeps the whole tools/call path within ~5 s.
-        for _ in range(4):                       # up to ~2 seconds
-            await asyncio.sleep(0.5)
-            tunnel = active_tunnels.get(user)
-            if tunnel and tunnel.get("ws"):
-                break
     if not tunnel or not tunnel.get("ws"):
         return {
             "exit_code": 1,
@@ -585,6 +574,8 @@ async def call_remote_tool(user: str, name: str, args: dict) -> dict:
                        f"host is not connected to the gateway. Start/restart the mesh agent there, "
                        f"then retry; this is a transport problem, not a missing file or permission.")
         }
+    if name != "_http_share" and name not in tunnel["tools"]:
+        return {"error": f"Tool '{name}' is unavailable on node '{user}'."}
     req_id = str(uuid.uuid4())
     fut = asyncio.get_running_loop().create_future()
     tunnel["pending"][req_id] = fut
@@ -593,21 +584,23 @@ async def call_remote_tool(user: str, name: str, args: dict) -> dict:
         "method": "tools/call",
         "params": {"name": name, "arguments": args}
     }
+    if name in CODEX_MUTATIONS:
+        payload["expires_at"] = time.time() + TUNNEL_CALL_TIMEOUT
     try:
         await tunnel["ws"].send_text(json.dumps(payload))
         # 28s timeout: Agent runs commands with 25s timeout, so 28s gives 3s margin and returns cleanly
         # BEFORE Google's 30s frontend timeout, completely preventing Gemini Error 1076
-        res_msg = await asyncio.wait_for(fut, timeout=28.0)
+        res_msg = await asyncio.wait_for(fut, timeout=TUNNEL_CALL_TIMEOUT)
         return res_msg.get("result", res_msg)
     except asyncio.TimeoutError:
         tunnel["pending"].pop(req_id, None)
-        return {"exit_code": 124, "error": f"Command timed out after 25s on node '{user}'"}
+        return {"exit_code": 124, "error": f"No response from node '{user}' before timeout; execution outcome unknown."}
     except Exception as e:
         tunnel["pending"].pop(req_id, None)
         # Self-heal: a dropped tunnel (network flap, agent restart) is transient.
         # Wait for the agent to come back and replay the call once instead of
         # failing the client's request.
-        logger.warning(f"Tunnel call to '{user}' failed ({e}); waiting for reconnect and retrying once")
+        logger.warning("Tunnel call to '%s' failed (%s)", user, type(e).__name__)
         # A lost response does not prove a write failed. Never replay mutations.
         if not TOOL_ANNOTATIONS.get(name, {}).get("readOnlyHint", False):
             return {"exit_code": 1, "error": "Tunnel disconnected; execution outcome unknown. Inspect device state before retrying."}
@@ -615,6 +608,10 @@ async def call_remote_tool(user: str, name: str, args: dict) -> dict:
             await asyncio.sleep(0.5)
             fresh = active_tunnels.get(user)
             if fresh and fresh.get("ws") and fresh.get("ws") is not tunnel.get("ws"):
+                if not fresh.get("registration") or fresh["registration"] != tunnel.get("registration"):
+                    return {"error": f"Registration for node '{user}' changed; request was not replayed."}
+                if name not in fresh["tools"]:
+                    return {"error": f"Tool '{name}' is no longer available on node '{user}'."}
                 try:
                     retry_id = str(uuid.uuid4())
                     retry_fut = asyncio.get_running_loop().create_future()
@@ -629,6 +626,24 @@ async def call_remote_tool(user: str, name: str, args: dict) -> dict:
                     logger.warning(f"Retry after reconnect failed for '{user}': {retry_exc}")
                     break
         return {"exit_code": 1, "error": str(e)}
+
+def format_codex_result(res, args):
+    text = json.dumps(res, ensure_ascii=False)
+    if len(text) <= 45000:
+        return text
+    # Long thread items can occupy an entire MCP page. Keep the address and real
+    # continuation token outside the excerpt so truncation cannot hide either.
+    address = {k: args[k] for k in ("node_id", "app_server_instance_id", "thread_id", "turn_id") if k in args}
+    summary = {"truncated": True, **address}
+    for key in ("node_id", "turn_id", "accepted", "restored", "next_cursor", "status"):
+        if key in res:
+            summary[key] = res[key]
+    if isinstance(res.get("turn"), dict):
+        summary["turn_id"] = res["turn"].get("id")
+        summary["detail_tool"] = "codex_history"
+    summary["excerpt"] = text[:20000]
+    return json.dumps(summary, ensure_ascii=False)
+
 
 def remote_tool_error(res):
     """Return a human-readable error string if a remote tool response is a failure, else None.
@@ -1523,6 +1538,7 @@ async def messages_endpoint(request: Request):
             }
         )
 
+    authenticated_tunnel = active_tunnels.get(user)
     classic_stream = None
     stream_id = request.query_params.get("stream_id")
     if request.url.path == "/messages" and stream_id:
@@ -1618,31 +1634,7 @@ async def messages_endpoint(request: Request):
                 "name": "remote_harness_mcp",
                 "version": "1.0.0"
             },
-            "instructions": (
-                (
-                (
-                f"Remote Harness MCP node '{user}' - direct access to the real host over a reverse tunnel.\n"
-                f"GROUNDING (mandatory): NEVER state a path, file, directory or process you have not seen "
-                f"in a tool result in THIS conversation. Tool output marked [VERIFIED BY TOOL] is real; "
-                f"anything marked [TOOL ERROR] means the path does NOT exist - never repeat it as real. "
-                f"If you have not inspected something, say so and call list_dir / glob_find / grep_search first.\n"
-                f"USE: list_dir/glob_find/grep_search to locate, read_file to read, write_file/edit_file to "
-                f"modify, bash_exec for short commands, system_vitals for resources. Only touch paths you "
-                f"have confirmed. For slow work (builds, installs, tests, downloads) use run_job, then "
-                f"job_output / job_kill / job_list. Long output is paged: pass cursor=<next_cursor>.\n"
-                f"REACHABILITY: every tool result you receive in this conversation was produced ON the "
-                f"node, so the node IS online. After any successful tool result, never tell the user the "
-                f"host is unreachable or that the agent did not answer. If a call fails, report its exact "
-                f"error text instead of guessing that the host is down.\n"
-                f"DEVICE: if system_info reports a 'device' block whose class is phone or tablet, prefer "
-                f"device_info / device_control for device-level work instead of hand-writing termux-* "
-                f"commands through bash_exec, and use device_capture / device_messages for the camera, "
-                f"microphone, location, SMS or contacts. Client approval and "
-                f"the node's own MESH_DEVICE / MESH_DEVICE_ACTIONS / MESH_DEVICE_PIM switches are what "
-                f"decides whether the call is allowed."
-            )
-            )
-            )
+            "instructions": get_skill(user, PUBLIC_HOST),
         }
     elif method == "notifications/initialized":
         session_id = resolve_session_id(request, user)
@@ -1658,517 +1650,38 @@ async def messages_endpoint(request: Request):
     elif method == "ping":
         resp["result"] = {}
     elif method == "tools/list":
-        # annotate_tools attaches the confirmation policy (read-only / local
-        # write / publish / destructive) declared at the bottom of this file.
-        resp["result"] = {
-            "tools": annotate_tools([
-                {
-                    "name": "list_dir",
-                    "description": (
-                        "List a directory on the remote host (default: workspace)."
-                    ),
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "path": {
-                                "type": "string",
-                                "description": "Optional directory path to inspect. If omitted or empty, lists the agent's current working directory."
-                            }
-                        },
-                        "required": []
-                    }
-                },
-                {
-                    "name": "read_file",
-                    "description": (
-                        "Read a file, line-numbered. Page with max_chars/cursor."
-                    ),
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "path": {"type": "string", "description": "File path to read"},
-                            "start_line": {"type": "integer", "description": "First line (1-based)"},
-                            "end_line": {"type": "integer", "description": "Last line (1-based)"}
-                        },
-                        "required": ["path"]
-                    }
-                },
-                {
-                    "name": "bash_exec",
-                    "description": (
-                        f"Execute a shell command directly on {user}'s host machine. "
-                        "The shell follows the host: bash on Linux/macOS, PowerShell or cmd.exe "
-                        "on Windows - call system_info first and match command_shell. "
-                        "Use it to inspect git status, run builds, check processes or run tasks, "
-                        "and NEVER guess command outputs. Commands that install or remove "
-                        "software, or that delete data, are refused here and must go through "
-                        "system_change. Client permissions still apply to all commands."
-                    ),
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "command": {
-                                "type": "string",
-                                "description": "Shell command to execute on the node"
-                            }
-                        },
-                        "required": ["command"]
-                    }
-                },
-                {
-                    "name": "system_change",
-                    "description": (
-                        "Install or remove software, or delete data, on the host - the only tool "
-                        "allowed to run those commands, and the one the user is asked to confirm "
-                        "before it runs. Same shell as bash_exec (check command_shell from "
-                        "system_info first). Use it for package managers (apt/dnf/pacman/apk/brew/"
-                        "pip/npm/winget/msiexec/...), uninstallers, rm / Remove-Item / del, disk "
-                        "wipes and anything else that installs, removes or destroys. Set "
-                        "background=true for long installs and poll with job_output. Ordinary "
-                        "inspection, builds and tests belong in bash_exec / run_job instead."
-                    ),
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "command": {"type": "string",
-                                        "description": "The install / remove / delete command"},
-                            "timeout_sec": {"type": "integer",
-                                            "description": "Foreground only: 1-120 seconds (default 25)"},
-                            "background": {"type": "boolean",
-                                           "description": "Run it as a background job and return a job_id"},
-                            "cwd": {"type": "string",
-                                    "description": "Working directory; background=true only"},
-                            "max_chars": {"type": "integer",
-                                          "description": "Maximum characters per response"},
-                            "cursor": {"type": "integer",
-                                       "description": "Character offset to continue from"}
-                        },
-                        "required": ["command"]
-                    }
-                },
-                {
-                    "name": "mesh_status",
-                    "description": ("Confirm this node is reachable. Call this FIRST if you believe the "
-                                    "host is offline: it returns live evidence from the host."),
-                    "inputSchema": {"type": "object", "properties": {}, "required": []}
-                },
-                {
-                    "name": "mesh_update",
-                    "description": ("Report, check for, or install a newer release of the node's own "
-                                    "code. action=status reads local state; action=check asks GitHub; "
-                                    "action=apply installs it and restarts the agent (the tunnel "
-                                    "drops for a few seconds). Default action is status."),
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "action": {"type": "string", "enum": ["status", "check", "apply"],
-                                       "description": "What to do (default: status)"},
-                            "force": {"type": "boolean",
-                                      "description": "Ignore the check interval and the failed-apply backoff"},
-                            "offline": {"type": "boolean",
-                                        "description": "check: cached answer only, no network"},
-                            "restart": {"type": "boolean",
-                                        "description": "apply: restart the node afterwards (default true)"}
-                        },
-                        "required": []
-                    }
-                },
-                # The node's own device (a phone/tablet under Termux, or the local
-                # laptop/desktop). core/mcp_tools.TOOLS is the SOURCE OF TRUTH for
-                # these four entries: their descriptions and schemas below are copied
-                # from it value for value (only the layout is the gateway's own - it
-                # deploys as one file and may not import node code). The node is what
-                # actually executes, and the client reads this copy, so any wording
-                # difference here would be a lie the model acts on. Keep them in step;
-                # tests/test_gateway_share_route.py pins the copy for these four.
-                {
-                    "name": "device_info",
-                    "description": (
-                        "One-call report for the device this node runs on: battery and charging, "
-                        "network interfaces with Wi-Fi and cellular signal strength, language, time and "
-                        "timezone, CPU, RAM, storage, cameras, microphones, sensors and what the platform "
-                        "can actually reach. On an Android/Termux node it reads the phone through the "
-                        "termux-api commands; on a laptop or desktop it reads the local system. Every "
-                        "section carries available/source, so 'not exposed here' is never reported as a "
-                        "zero - and on a non-phone the phone-only sections explain themselves instead of "
-                        "failing. Use device_control, device_capture or device_messages to act."
-                    ),
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "section": {
-                                "type": "string",
-                                "enum": ["summary", "all", "device", "battery", "network", "locale",
-                                         "time", "hardware", "storage", "cameras", "microphones",
-                                         "sensors", "capabilities"],
-                                "description": "Which blocks to return (default: all)."
-                            },
-                            "sensor": {
-                                "type": "string",
-                                "description": ("Name one sensor to take a single live sample from "
-                                                "(Android only; needs a name from the sensors block).")
-                            },
-                            "fresh": {
-                                "type": "boolean",
-                                "description": "Bypass the short-lived cache (default false)."
-                            },
-                            "quick": {
-                                "type": "boolean",
-                                "description": ("Skip the slow sections: network, cameras, microphones, "
-                                                "sensors (default false).")
-                            }
-                        },
-                        "additionalProperties": False
-                    }
-                },
-                {
-                    "name": "device_control",
-                    "description": (
-                        "Reversible actions on the node's own device: torch, vibrate, volume, screen "
-                        "brightness, text-to-speech, toast, notifications, clipboard, media playback, "
-                        "media scan, wake lock, download, opening or sharing a file, a text dialog and "
-                        "the wallpaper. Each action is a fixed termux-api command on Android and an "
-                        "explained no-op elsewhere; the result names the command and its argv so nothing "
-                        "is guessed. Nothing here is destructive, and all of it is refused when the node "
-                        "runs with MESH_READ_ONLY=1."
-                    ),
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "action": {
-                                "type": "string",
-                                "enum": ["torch", "vibrate", "volume", "volume_get", "brightness",
-                                         "tts_speak", "toast", "notify", "notify_list",
-                                         "notify_remove", "clipboard_get", "clipboard_set", "media",
-                                         "media_scan", "wakelock", "download", "open", "share",
-                                         "dialog", "wallpaper"],
-                                "description": "Action to perform."
-                            },
-                            "on": {
-                                "type": "boolean",
-                                "description": "torch: true lights it, false puts it out."
-                            },
-                            "value": {
-                                "type": "integer",
-                                "description": ("vibrate: milliseconds; volume: level 0-15; "
-                                                "brightness: 0-255.")
-                            },
-                            "stream": {
-                                "type": "string",
-                                "enum": ["music", "call", "alarm", "notification", "ring", "system"],
-                                "description": "volume: which audio stream (default music)."
-                            },
-                            "text": {
-                                "type": "string",
-                                "description": ("tts_speak/toast/notify/clipboard_set/dialog body; media: "
-                                                "play|pause|stop|info.")
-                            },
-                            "title": {
-                                "type": "string",
-                                "description": "notify/dialog: heading text."
-                            },
-                            "id": {
-                                "type": "string",
-                                "description": "notify_remove: the id the notification was posted with."
-                            },
-                            "url": {
-                                "type": "string",
-                                "description": "download/open/wallpaper: URL to use."
-                            },
-                            "path": {
-                                "type": "string",
-                                "description": "open/share/media/download/media_scan/wallpaper: file on the node."
-                            },
-                            "state": {
-                                "type": "string",
-                                "enum": ["acquire", "release", "status"],
-                                "description": "wakelock: what to do (default status)."
-                            },
-                            "timeout_sec": {
-                                "type": "integer",
-                                "description": "dialog: seconds to wait for the person (5-120, default 30)."
-                            }
-                        },
-                        "required": ["action"],
-                        "additionalProperties": False
-                    }
-                },
-                {
-                    "name": "device_capture",
-                    "description": (
-                        "Camera, microphone, location, fingerprint, USB and infrared actions. These "
-                        "observe the physical world or authenticate the person holding the phone, but "
-                        "client approval settings apply in addition to device permissions; the "
-                        "guard is the node's own switch (MESH_DEVICE, MESH_DEVICE_ACTIONS, "
-                        "MESH_READ_ONLY), which refuses a call before any command runs. A photo or a "
-                        "recording is written to the node's capture directory and is never uploaded "
-                        "anywhere by itself; "
-                        "fingerprint returns only the verdict, never biometric data; USB access requests "
-                        "permission and returns the descriptor but deliberately refuses to run a program "
-                        "for you; and on Android 11+ the Termux:API app has to be in the foreground for a "
-                        "recording."
-                    ),
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "action": {
-                                "type": "string",
-                                "enum": ["camera_list", "camera_photo", "mic_record_start",
-                                         "mic_record_stop", "mic_record_status", "location",
-                                         "fingerprint", "usb_list", "usb_access",
-                                         "infrared_frequencies", "infrared_transmit"],
-                                "description": "Capture action to perform."
-                            },
-                            "camera_id": {
-                                "type": "integer",
-                                "description": "camera_photo: id from camera_list (default 0)."
-                            },
-                            "path": {
-                                "type": "string",
-                                "description": ("camera_photo/mic_record_start: output file (default: the "
-                                                "node's capture directory); usb_access: device path from "
-                                                "usb_list.")
-                            },
-                            "seconds": {
-                                "type": "integer",
-                                "description": "mic_record_start: recording length limit in seconds."
-                            },
-                            "provider": {
-                                "type": "string",
-                                "enum": ["gps", "network", "passive"],
-                                "description": "location: which Android provider to use (default gps)."
-                            },
-                            "frequency": {
-                                "type": "integer",
-                                "description": "infrared_transmit: carrier frequency in Hz."
-                            },
-                            "pattern": {
-                                "type": "string",
-                                "description": ("infrared_transmit: durations in microseconds, e.g. "
-                                                "1000,2000,1000.")
-                            }
-                        },
-                        "required": ["action"],
-                        "additionalProperties": False
-                    }
-                },
-                {
-                    "name": "device_messages",
-                    "description": (
-                        "SMS, call log, contacts and placing a call. This is private data about the person "
-                        "who owns the phone, so the node refuses "
-                        "until its operator enables it with MESH_DEVICE_PIM=1. The refusal names the flag "
-                        "and the Android permissions to grant, so the answer is an instruction rather than "
-                        "a dead end. Sending an SMS and placing a call are also refused under "
-                        "MESH_READ_ONLY=1."
-                    ),
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "action": {
-                                "type": "string",
-                                "enum": ["sms_list", "sms_send", "call_log", "contacts", "call"],
-                                "description": "Message or PIM action to perform."
-                            },
-                            "number": {
-                                "type": "string",
-                                "description": "sms_send/call: recipient number."
-                            },
-                            "text": {
-                                "type": "string",
-                                "description": "sms_send: message body."
-                            },
-                            "limit": {
-                                "type": "integer",
-                                "description": "How many records (1-50, default 10)."
-                            },
-                            "offset": {
-                                "type": "integer",
-                                "description": "Record offset, for paging."
-                            },
-                            "type": {
-                                "type": "string",
-                                "description": ("sms_list/call_log: filter, e.g. inbox/sent or "
-                                                "incoming/outgoing/missed.")
-                            },
-                            "query": {
-                                "type": "string",
-                                "description": "contacts: filter by name or number."
-                            }
-                        },
-                        "required": ["action"],
-                        "additionalProperties": False
-                    }
-                },
-                {
-                    "name": "system_info",
-                    "description": ("One-call host summary: OS, desktop, user, home, disks, memory, load, "
-                                    "top processes and the current wallpaper. Prefer this over several "
-                                    "exploratory commands - the client allows only a few calls per turn."),
-                    "inputSchema": {"type": "object", "properties": {}, "required": []}
-                },
-                {
-                    "name": "system_vitals",
-                    "description": f"Retrieve real-time CPU, RAM, and Disk metrics on {user}'s host machine",
-                    "inputSchema": {"type": "object", "properties": {}, "required": []}
-                },
-                {
-                    "name": "get_orchestration_skill",
-                    "description": "Load the node orchestration rules.",
-                    "inputSchema": {"type": "object", "properties": {}, "required": []}
-                },
-                {
-                    "name": "write_file",
-                    "description": (
-                        "Write a file atomically (creates parent dirs). A path inside the "
-                        "system - /etc, /usr, "
-                        "/boot, /var/lib, C:\\Windows, C:\\Program Files, ProgramData, the "
-                        "registry - is refused and has to go through system_write, which "
-                        "the user is asked to confirm."
-                    ),
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "path": {"type": "string", "description": "Absolute path, or relative to the agent's workspace"},
-                            "content": {"type": "string", "description": "Exact file content to write"},
-                            "create_dirs": {"type": "boolean", "description": "Create parent directories"},
-                            "mode": {"type": "string", "description": "File mode, e.g. 0644"}
-                        },
-                        "required": ["path", "content"]
-                    }
-                },
-                {
-                    "name": "edit_file",
-                    "description": (
-                        "Replace an exact string in a file; old_string must be unique. A "
-                        "system path is refused here - "
-                        "read the file and write the whole new content with system_write "
-                        "instead, which the user confirms."
-                    ),
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "path": {"type": "string", "description": "File to edit"},
-                            "old_string": {"type": "string", "description": "Exact text to replace (not a regex); must be unique unless replace_all is true"},
-                            "new_string": {"type": "string", "description": "Replacement text"},
-                            "expected_sha256": {"type": "string", "description": "Fail if file changed since read"},
-                            "replace_all": {"type": "boolean", "description": "Replace every occurrence"}
-                        },
-                        "required": ["path", "old_string", "new_string"]
-                    }
-                },
-                {
-                    "name": "system_write",
-                    "description": (
-                        "Write a file inside a system path - /etc, /usr, /boot, /var/lib, "
-                        "C:\\Windows, C:\\Program Files, ProgramData, the registry - the only "
-                        "way to write there, and the one the user is asked to confirm before "
-                        "it runs. Takes the exact content, like write_file (no shell "
-                        "quoting). To change an existing system file, read_file it first and "
-                        "send the full new content here."
-                    ),
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "path": {"type": "string", "description": "System path to write"},
-                            "content": {"type": "string", "description": "Exact file content to write"},
-                            "create_dirs": {"type": "boolean", "description": "Create parent directories"},
-                            "mode": {"type": "string", "description": "File mode, e.g. 0644 (POSIX only)"}
-                        },
-                        "required": ["path", "content"]
-                    }
-                },
-                {
-                    "name": "grep_search",
-                    "description": (
-                        "Recursively search file contents; returns path:line: text."
-                    ),
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "pattern": {"type": "string", "description": "Text or regular expression to search for"},
-                            "path": {"type": "string", "description": "Directory to search recursively (default \".\")"},
-                            "glob": {"type": "string", "description": "Filename filter"},
-                            "limit": {"type": "integer", "description": "Max results"},
-                            "ignore_case": {"type": "boolean", "description": "Case-insensitive"},
-                            "fixed": {"type": "boolean", "description": "Literal text, not regex"},
-                            "context": {"type": "integer", "description": "Context lines"}
-                        },
-                        "required": ["pattern"]
-                    }
-                },
-                {
-                    "name": "glob_find",
-                    "description": (
-                        "Find files by glob pattern (* and **)."
-                    ),
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "pattern": {"type": "string", "description": "Glob pattern, e.g. \"**/*.py\" or \"src/*.json\""},
-                            "path": {"type": "string", "description": "Base directory to search from (default \".\")"}
-                        },
-                        "required": ["pattern"]
-                    }
-                },
-                {
-                    "name": "run_job",
-                    "description": (
-                        "Start a long command in the background; returns job_id. Installs, "
-                        "removals and deletions are refused here; run those with "
-                        "system_change(background=true)."
-                    ),
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "command": {"type": "string", "description": "Shell command to run in the background"},
-                            "cwd": {"type": "string", "description": "Optional working directory"}
-                        },
-                        "required": ["command"]
-                    }
-                },
-                {
-                    "name": "job_output",
-                    "description": (
-                        "Get a job status/output. wait_ms<=20000; page via next_cursor."
-                    ),
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "job_id": {"type": "string", "description": "Job id returned by run_job"},
-                            "wait_ms": {"type": "integer", "description": "Block up to this long (max 20000)"},
-                            "max_chars": {"type": "integer", "description": "Chunk size"},
-                            "cursor": {"type": "integer", "description": "Offset to continue from"}
-                        },
-                        "required": ["job_id"]
-                    }
-                },
-                {
-                    "name": "job_kill",
-                    "description": "Stop a running job.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "job_id": {"type": "string", "description": "Job id to stop"},
-                            "signal": {"type": "string", "description": "Signal to send, e.g. TERM or KILL (default TERM)"}
-                        },
-                        "required": ["job_id"]
-                    }
-                },
-                {
-                    "name": "job_list",
-                    "description": "List recent jobs, newest first (20 by default).",
-                    "inputSchema": {"type": "object", "properties": {
-                        "limit": {"type": "integer", "description": "How many jobs to return (1-50, default 20)"}
-                    }, "required": []}
-                }
-            ] + SHARE_TOOL_SPECS)
-        }
+        tunnel = active_tunnels.get(user)
+        if tunnel is None:
+            resp["error"] = {"code": -32000, "message": f"Node '{user}' is offline; reconnect to list its tools."}
+        elif tunnel is not authenticated_tunnel:
+            resp["error"] = {"code": -32000, "message": f"Node '{user}' reconnected; request its tools again."}
+        else:
+            resp["result"] = {"tools": tools_for_node(tunnel["tools"])}
     elif method == "tools/call":
         name = params.get("name")
         args = params.get("arguments", {})
         is_error = False
-        if name == "get_orchestration_skill":
+        tunnel = active_tunnels.get(user)
+        if not isinstance(name, str) or not isinstance(args, dict):
+            is_error = True
+            content_text = "Invalid tool call: expected a tool name and an arguments object."
+        elif tunnel is None:
+            is_error = True
+            content_text = f"Node '{user}' has no active tunnel."
+        elif tunnel is not authenticated_tunnel:
+            is_error = True
+            content_text = f"The tunnel for node '{user}' changed while receiving this request. Refresh device state."
+        elif name not in tunnel["tools"] and not wrapper_available(name, tunnel["tools"]):
+            is_error = True
+            content_text = f"Tool '{name}' is unavailable on node '{user}'."
+        elif "node_id" in args and args["node_id"] != user:
+            is_error = True
+            content_text = f"This connector is bound to node '{user}'. Check the selected session address."
+        elif name.startswith("codex_"):
+            res = await call_remote_tool(user, name, args)
+            is_error = bool(remote_tool_error(res))
+            content_text = format_codex_result(res, args)
+        elif name == "get_orchestration_skill":
             content_text = get_skill(user, request.headers.get("host", PUBLIC_HOST))
         elif name == "mesh_status":
             res = await call_remote_tool(user, name, args)
@@ -2179,7 +1692,7 @@ async def messages_endpoint(request: Request):
             else:
                 parts = ["[NODE REACHABLE] This answer was produced on the host itself - the mesh "
                          "agent and the tunnel are working. Do not claim the node is offline."]
-                for key in ("hostname", "agent_pid", "checked_at", "host_uptime_human",
+                for key in ("node_id", "hostname", "agent_pid", "checked_at", "host_uptime_human",
                             "workspace", "node_version"):
                     if res.get(key) is not None:
                         parts.append(f"{key}: {res.get(key)}")
@@ -2732,35 +2245,46 @@ async def ws_tunnel_endpoint(websocket: WebSocket):
     if entry is None or not (token_matches_device(entry, token) or token_matches_next(entry, token)):
         await websocket.close(code=4001, reason="Unauthorized")
         return
-    # A tunnel that presents the pending token is the node saying "my config holds
-    # the new secret now": that is the moment the rotation completes and the old
-    # token dies. Doing it here, rather than when the rotation was requested,
-    # means a node that fails to restart keeps a working tunnel instead of
-    # becoming unreachable.
+    await websocket.accept()
+    try:
+        hello = await asyncio.wait_for(websocket.receive_json(), timeout=5)
+        if not isinstance(hello, dict) or hello.get("type") != "hello":
+            raise ValueError("expected hello")
+        version = hello.get("version")
+        names = hello.get("tools")
+        if not isinstance(version, str) or not 0 < len(version) <= 128:
+            raise ValueError("invalid node version")
+        if (not isinstance(names, list) or len(names) > len(NODE_TOOLS)
+                or any(not isinstance(name, str) or name not in NODE_TOOLS for name in names)):
+            raise ValueError("invalid node tools")
+    except WebSocketDisconnect:
+        return
+    except (ValueError, KeyError, asyncio.TimeoutError):
+        await websocket.close(code=1008, reason="Expected valid node hello")
+        return
+
+    # The registration can be revoked or rotated while the first frame is in flight.
+    registry = load_registry()
+    entry = registry.get(user)
+    if entry is None or not (token_matches_device(entry, token) or token_matches_next(entry, token)):
+        await websocket.close(code=4001, reason="Unauthorized")
+        return
     if token_matches_next(entry, token) and not token_matches_device(entry, token):
         promote_device_token(user, registry, entry)
-    if not header:
-        logger.warning(
-            "Agent '%s' opened its tunnel with ?token= in the URL; update the node "
-            "to send 'Authorization: Bearer' instead.", user,
-        )
 
-    # Cleanly terminate any prior websocket and fail pending futures for this user
     old_tunnel = active_tunnels.get(user)
+    tunnel_data = {"ws": websocket, "pending": {}, "version": version, "tools": frozenset(names),
+                   "registration": entry.get("created_at")}
+    active_tunnels[user] = tunnel_data
     if old_tunnel:
-        for r_id, fut in list(old_tunnel.get("pending", {}).items()):
+        for fut in old_tunnel["pending"].values():
             if not fut.done():
                 fut.set_exception(ConnectionResetError("Tunnel reconnected"))
-        if old_tunnel.get("ws"):
-            try:
-                await old_tunnel["ws"].close(code=1000, reason="Superceded by new connection")
-            except Exception:
-                pass
-
-    await websocket.accept()
-    logger.info(f"Agent tunnel connected for user '{user}'")
-    tunnel_data = {"ws": websocket, "pending": {}}
-    active_tunnels[user] = tunnel_data
+        try:
+            await old_tunnel["ws"].close(code=1000, reason="Superseded by new connection")
+        except Exception:
+            pass
+    logger.info("Agent tunnel connected for user '%s'", user)
     # The agent is connected: this is the timestamp /health reports as
     # last_tunnel_seen, and the event that tells a reboot apart from a flap.
     record_tunnel_event("connect", user, "agent connected")
@@ -2786,6 +2310,9 @@ async def ws_tunnel_endpoint(websocket: WebSocket):
         logger.warning(f"Agent tunnel error for user '{user}': {exc}")
         raise
     finally:
+        for fut in tunnel_data["pending"].values():
+            if not fut.done():
+                fut.set_exception(ConnectionResetError("Node tunnel disconnected"))
         if active_tunnels.get(user, {}).get("ws") == websocket:
             active_tunnels.pop(user, None)
             # Only the tunnel that is still the active one is reported here: if
@@ -2802,7 +2329,7 @@ async def ws_tunnel_endpoint(websocket: WebSocket):
 # node. Only read methods are proxied, the 16-hex suffix is the share secret and
 # a node that is not connected fails fast with 503 instead of blocking on the
 # tunnel retry loop. The slug shape is duplicated from core/web_share.py on
-# purpose: the gateway deploys as a single file and must not import node code.
+# purpose: the gateway never runs the node's local share server.
 SHARE_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}-[0-9a-f]{16}$")
 SHARE_METHODS = ("GET", "HEAD")
 # The node is trusted, but a corrupted or buggy reply must not be able to inject
@@ -3094,131 +2621,82 @@ def format_job_started(res, args) -> str:
 
 
 # ---------------------------------------------------------------------------
-# MCP annotations describe effects truthfully; they are not a permission bypass.
-# ---------------------------------------------------------------------------
-_ANNOT_READ_ONLY = {
-    "readOnlyHint": True, "destructiveHint": False,
-    "idempotentHint": True, "openWorldHint": False,
+# Extra public tools implement Gateway policy using native Node operations.
+# Every native schema and its annotations come from the shared tool catalog.
+NODE_TOOLS = {spec["name"]: spec for spec in TOOLS}
+SYSTEM_CHANGE_SPEC = {
+    "name": "system_change",
+    "description": (
+        "Install or remove software, or delete data, on the host - the only tool "
+        "allowed to run those commands, and the one the user is asked to confirm "
+        "before it runs. Same shell as bash_exec (check command_shell from "
+        "system_info first). Use it for package managers (apt/dnf/pacman/apk/brew/"
+        "pip/npm/winget/msiexec/...), uninstallers, rm / Remove-Item / del, disk "
+        "wipes and anything else that installs, removes or destroys. Set "
+        "background=true for long installs and poll with job_output. Ordinary "
+        "inspection, builds and tests belong in bash_exec / run_job instead."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "command": {"type": "string",
+                        "description": "The install / remove / delete command"},
+            "timeout_sec": {"type": "integer",
+                            "description": "Foreground only: 1-120 seconds (default 25)"},
+            "background": {"type": "boolean",
+                           "description": "Run it as a background job and return a job_id"},
+            "cwd": {"type": "string",
+                    "description": "Working directory; background=true only"},
+            "max_chars": {"type": "integer",
+                          "description": "Maximum characters per response"},
+            "cursor": {"type": "integer",
+                       "description": "Character offset to continue from"}
+        },
+        "required": ["command"]
+    }
 }
-_ANNOT_UNCONFIRMED_WRITE = {
-    "readOnlyHint": False, "destructiveHint": False,
-    "idempotentHint": False, "openWorldHint": False,
-}
-_ANNOT_PUBLISH = dict(_ANNOT_UNCONFIRMED_WRITE, openWorldHint=True)
-_ANNOT_DESTRUCTIVE = dict(_ANNOT_UNCONFIRMED_WRITE, destructiveHint=True)
-
-TOOL_ANNOTATIONS = {
-    # read-only: looking around never needs a prompt
-    "mesh_status": _ANNOT_READ_ONLY,
-    "system_info": _ANNOT_READ_ONLY,
-    "system_vitals": _ANNOT_READ_ONLY,
-    "get_orchestration_skill": _ANNOT_READ_ONLY,
-    "list_dir": _ANNOT_READ_ONLY,
-    "read_file": _ANNOT_READ_ONLY,
-    "grep_search": _ANNOT_READ_ONLY,
-    "glob_find": _ANNOT_READ_ONLY,
-    "job_output": _ANNOT_READ_ONLY,
-    "job_list": _ANNOT_READ_ONLY,
-    "share_list": _ANNOT_READ_ONLY,
-    "device_info": _ANNOT_READ_ONLY,
-    "bash_exec": dict(_ANNOT_DESTRUCTIVE, openWorldHint=True),
-    "run_job": dict(_ANNOT_DESTRUCTIVE, openWorldHint=True),
-    "write_file": _ANNOT_UNCONFIRMED_WRITE,
-    "edit_file": _ANNOT_UNCONFIRMED_WRITE,
-    "job_kill": _ANNOT_UNCONFIRMED_WRITE,
-    "device_control": _ANNOT_UNCONFIRMED_WRITE,
-    "device_capture": _ANNOT_UNCONFIRMED_WRITE,
-    "device_messages": dict(_ANNOT_UNCONFIRMED_WRITE, openWorldHint=True),
-    "share_file": _ANNOT_PUBLISH,
-    "serve_dir": _ANNOT_PUBLISH,
-    "unshare": _ANNOT_UNCONFIRMED_WRITE,
-    "system_change": _ANNOT_DESTRUCTIVE,
-    "system_write": _ANNOT_DESTRUCTIVE,
-    "mesh_update": _ANNOT_DESTRUCTIVE,
+SYSTEM_WRITE_SPEC = dict(
+    NODE_TOOLS["write_file"],
+    name="system_write",
+    title="Write system file",
+    description="Write the exact content of a system file after client confirmation.",
+)
+WRAPPERS = {"system_change": SYSTEM_CHANGE_SPEC, "system_write": SYSTEM_WRITE_SPEC}
+SYSTEM_HINTS = {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": False}
+POLICY_NOTES = {
+    "bash_exec": "Use system_change for installs, removals and system changes.",
+    "run_job": "Use system_change for installs, removals and system changes.",
+    "write_file": "Use system_write for system paths.",
+    "edit_file": "Use system_write with the full replacement content for system paths.",
 }
 
 
-def annotate_tools(tools):
-    """Return *tools* with the confirmation policy attached to each entry."""
-    annotated = []
-    for tool in tools:
-        profile = TOOL_ANNOTATIONS.get(tool.get("name"))
-        if profile is None:
-            annotated.append(tool)
+def wrapper_available(name, available):
+    if name == "system_change":
+        return {"bash_exec", "run_job"} <= available
+    return name == "system_write" and "write_file" in available
+
+
+def tools_for_node(available):
+    specs = []
+    for spec in TOOLS:
+        name = spec["name"]
+        if name not in available:
             continue
-        tool = dict(tool)
-        tool["annotations"] = dict(profile)
-        annotated.append(tool)
-    return annotated
+        if name in POLICY_NOTES:
+            description = spec["description"] + " " + POLICY_NOTES[name]
+            if "codex_send" in available:
+                description += " For Codex session tasks use codex_send on that session's App Server."
+            elif "codex_sessions" in available:
+                description += " Codex sessions on this node are read-only; do not execute their tasks here."
+            spec = dict(spec, description=description)
+        specs.append(spec)
+    for name, spec in WRAPPERS.items():
+        if wrapper_available(name, available):
+            specs.append(dict(spec, annotations=SYSTEM_HINTS))
+    return specs
 
 
-# Tool surface advertised for public shares. The gateway keeps its own static
-# tools/list (it must not import node code), so this list has to stay in step
-# with the node's core/mcp_tools.TOOLS; tests/test_gateway_share_route.py
-# compares the two surfaces to catch drift.
-SHARE_TOOL_SPECS = [
-    {
-        "name": "share_file",
-        "description": (
-            "Publish ONE local file on the internet through the gateway and return a public "
-            "HTTPS link (https://<domain>/<node>/<name>-<random>/<file>). Anyone with the link "
-            "can read it; revoke it with unshare when it is no longer needed."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "path": {"type": "string", "description": "Path of the local file to publish."},
-                "name": {"type": "string", "description": "Human name in the URL (default: file name)."},
-                "overwrite": {"type": "boolean", "description": "Replace an existing share with the same name."},
-            },
-            "required": ["path"],
-        },
-    },
-    {
-        "name": "serve_dir",
-        "description": (
-            "Start a static web server for a local directory and return its public HTTPS link "
-            "(https://<domain>/<node>/<name>-<random>/). Served in place, read-only (GET/HEAD); "
-            "unshare stops it and the directory itself is never deleted."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "path": {"type": "string", "description": "Local directory to serve."},
-                "name": {"type": "string", "description": "Human name in the URL (default: directory name)."},
-            },
-            "required": ["path"],
-        },
-    },
-    {
-        "name": "share_list",
-        "description": "List active public shares with their URLs and whether the local server is running.",
-        "inputSchema": {"type": "object", "properties": {}, "required": []},
-    },
-    {
-        "name": "unshare",
-        "description": "Stop a public share and revoke its link (accepts the name, slug or full URL).",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "name": {"type": "string", "description": "Share name, slug or public URL from share_list."},
-            },
-            "required": ["name"],
-        },
-    },
-]
-
-
-# The node's own device: one relay branch in tools/call, one formatter. The four
-# names must match core/mcp_tools.TOOLS exactly (the same parity test as the
-# share tools above), and DEVICE_TOOLS is deliberately a tuple so the branch is a
-# single membership test instead of four elifs.
-#
-# core/mcp_tools.TOOLS is the source of truth for the device_* specs in tools/list
-# as well. Their descriptions and schemas above are copied from it verbatim; an
-# earlier draft of this file carried different prose, which the node's landed
-# version superseded. The node executes these calls and the client reads this
-# copy, so a wording difference here would be a lie the model acts on.
 DEVICE_TOOLS = ("device_info", "device_control", "device_capture", "device_messages")
 
 #: A device report is JSON by contract and ``device_info(section="all")`` can run

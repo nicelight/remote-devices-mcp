@@ -79,7 +79,7 @@ def test_public_url_uses_the_shared_domain():
 
 def test_skill_advertises_the_shared_domain_only():
     skill = gateway.get_skill("node-one", gateway.PUBLIC_HOST)
-    assert f"{gateway.PUBLIC_BASE_URL}/sse?user=node-one" in skill
+    assert f"{gateway.PUBLIC_BASE_URL}/mcp?user=node-one" in skill
     assert "node-one.smart-server.online" not in skill
     assert f"Target Node: node-one (shared gateway {gateway.PUBLIC_HOST})" in skill
 

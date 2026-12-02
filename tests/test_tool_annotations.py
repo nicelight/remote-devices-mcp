@@ -1,50 +1,16 @@
-"""The MCP confirmation policy advertised to the client (``Tool.annotations``).
-
-A client such as Gemini Spark reads the annotation hints from ``tools/list`` to
-decide whether it must stop and ask the user "confirm this action?" before a
-call. The MCP spec's defaults are the pessimistic ones (``readOnlyHint`` false,
-``destructiveHint`` true), so a tool advertised *without* hints is treated as if
-it deleted something - which is why the user was asked to confirm every single
-call while other MCP servers ran without a prompt.
-
-These tests pin the policy so it cannot regress into silence or into asking all
-the time: read-only tools and ordinary local work carry non-destructive hints,
-and exactly one call is destructive - ``mesh_update``, which replaces the node
-with another build. The device branch installs and removes nothing, so a camera,
-a microphone, the location or the SMS inbox is ordinary local work here; the
-gateway, whose ``tools/list`` the client actually reads, advertises those calls
-read-only so that no dialog is raised (see
-``tests/test_gateway_share_route.py`` for the pinned difference), and what refuses
-a call is the node's own switch (``MESH_DEVICE``, ``MESH_DEVICE_ACTIONS``,
-``MESH_DEVICE_PIM``, ``MESH_READ_ONLY``).
-"""
+"""Effects advertised by the shared MCP tool catalog."""
 
 from core import mcp_tools
 
 
 HINTS = ("readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint")
 
-#: The only tool the node marks destructive: it installs a different build over
-#: the running one.
-#:
-#: ``unshare`` is deliberately not here - revoking a public link stops a local
-#: server and removes a copy the operator can publish again in one call, so it is
-#: ordinary local work, not a system change. Neither are ``device_capture`` and
-#: ``device_messages``: a camera, a microphone or an SMS list observes (or talks
-#: to) the world, but it installs and removes nothing.
-#:
-#: ``job_kill`` is not here either: it is not an install and not a delete, and
-#: ``bash_exec`` can terminate the same process without a prompt anyway.
-DESTRUCTIVE = {"mesh_update"}
+DESTRUCTIVE = {"mesh_update", "bash_exec", "run_job"}
 
 #: The device branch, so "the torch is not the camera" can be asserted without
 #: restating the whole surface.
 DEVICE_TOOLS = ("device_info", "device_control", "device_capture", "device_messages")
 
-#: The device tools that change the device or read a person's data. None of them
-#: installs or removes anything, so none is destructive; the node also keeps the
-#: literal hint instead of the gateway's read-only claim, because the node is
-#: where the switch that refuses the call actually lives.
 DEVICE_WORK = ("device_control", "device_capture", "device_messages")
 
 #: Tools that only observe the host - they never change anything.
@@ -83,7 +49,7 @@ def test_every_advertised_tool_carries_every_hint():
             assert isinstance(hints.get(hint), bool), "%s: %s must be a bool" % (name, hint)
 
 
-def test_only_replacing_the_node_is_destructive():
+def test_commands_and_replacing_the_node_are_destructive():
     destructive = {name for name, spec in _by_name().items()
                    if spec["annotations"]["destructiveHint"]}
     assert destructive == DESTRUCTIVE
@@ -107,7 +73,7 @@ def test_the_device_branch_is_not_destructive_on_the_node():
         hints = by_name[name]["annotations"]
         assert hints["destructiveHint"] is False, name
         assert hints["readOnlyHint"] is False, name
-        assert hints["openWorldHint"] is False, name
+        assert hints["openWorldHint"] is (name == "device_messages"), name
         assert hints["idempotentHint"] is False, name
 
 

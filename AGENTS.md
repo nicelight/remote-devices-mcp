@@ -9,7 +9,7 @@
 
 ## Однозначная цель установки
 - Обычная установка создаёт клиентского агента на хосте, где выполняется установщик.
-- Gateway уже работает удалённо. Не устанавливать Gateway и не выбирать конкретный клиент по описаниям инфраструктуры.
+- Обычная установка агента предполагает уже развёрнутый удалённый Gateway. Цель установки определяется местом запуска установщика.
 - Имя нового клиента определяется по текущему хосту; --user / -User меняет только его имя. Повторная установка сохраняет локальный agent.env, идентичность, ключи и настройки.
 - Другой хост становится целью только при явном запуске установщика на нём или явно указанном SSH-режиме.
 - Acer, vps-node, techno и любые имена в истории, примерах или скриншотах — контекст, а не клиент по умолчанию и не разрешение перенастроить устройство.
@@ -24,14 +24,11 @@
 - Коннектор: `https://<gateway>/mcp?user=<device>&token=<link_key>`, в ChatGPT — No authentication; ключ проверяет Gateway.
 - Не повторять автоматически изменяющую команду после потери ответа. `readOnlyHint` должен соответствовать реальному поведению инструмента.
 
-## Развёртывание — существующая инфраструктура, не цели установки
-- VPS `108.181.252.78`, SSH alias `igorprod`; Gateway `https://mcp.natureonzoom.win`.
-- Код `/opt/remote-harness-mcp`, служба `rhm-gateway.service`, пользователь `rhm-gateway`, Python venv; внутренний адрес `172.19.0.1:8096`.
-- Gateway работает без Docker; HTTPS обслуживает **существующий** Caddy в Docker, конфиг `/opt/caddy/Caddyfile`. На VPS есть другие сервисы — сохранять их работу.
-- Registry `/var/lib/rhm-gateway/registry.json`; секреты `/etc/remote-harness-mcp/gateway.env`.
-- VPS-агент `rhm-node.service`, узел `vps-node`, workspace `/var/lib/rhm-node`; телефон — отдельный узел `techno`.
-- Подробности: `docs/ONBOARDING_DEPLOYMENT.md`, `docs/SELF_HOSTED_GATEWAY_RU.md`, шаблоны `ops/systemd/`. Старый `deploy_gateway.sh` под эту инфраструктуру не адаптирован.
-- Документы содержат исторические результаты: перед заявлениями о текущем состоянии проверять его. ChatGPT → Gateway → VPS ранее подтверждён пользователем; причина сбоя публичного Gateway автора не установлена.
+## Состояние развёртывания на 1 декабря 2026 года
+- Новый Gateway развёрнут на `sergprod` (`162.35.53.207`). A-запись `mcp.natureonzoom.win` указывает на этот адрес в режиме DNS only. Общий Caddy в Docker проксирует запросы на `172.19.0.1:8096`.
+- Служба `rhm-gateway.service` запускает один worker от `rhm-gateway`. Код и venv находятся в `/opt/remote-harness-mcp`, настройки в `/etc/remote-harness-mcp/gateway.env`, новый реестр в `/var/lib/rhm-gateway/registry.json`. Используется прежний Google OAuth web client с callback `https://mcp.natureonzoom.win/auth/google/callback`.
+- Старые службы Gateway и Node на `igorprod`, агенты на `sergprod` и Acer сняты. На `igorprod` сохранены пользователь `rhm-node` и его файлы Codex и SSH. Для каждого постоянного узла предусмотрены новый pairing и собственный коннектор ChatGPT.
+- Настройка описана в `docs/CODEX_MCP_RU.md`, шаблоны служб — в `ops/systemd/`. `docs/ONBOARDING_DEPLOYMENT.md` и `docs/SELF_HOSTED_GATEWAY_RU.md` описывают прежнюю установку.
 
 ## Проверки и секреты
 - Использовать существующий `.venv`; зависимости Gateway — `requirements-gateway.txt`, интеграций — `requirements-integration.txt`.

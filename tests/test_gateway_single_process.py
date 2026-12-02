@@ -29,7 +29,7 @@ def test_mutation_is_not_replayed_after_uncertain_disconnect(monkeypatch):
             raise ConnectionError("response lost")
 
     ws = BrokenSocket()
-    monkeypatch.setattr(gateway, "active_tunnels", {"one": {"ws": ws, "pending": {}}})
+    monkeypatch.setattr(gateway, "active_tunnels", {"one": {"ws": ws, "pending": {}, "tools": {"bash_exec"}}})
     result = asyncio.run(gateway.call_remote_tool("one", "bash_exec", {"command": "echo changed"}))
     assert ws.calls == 1
     assert "outcome unknown" in result["error"]

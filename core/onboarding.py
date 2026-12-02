@@ -22,6 +22,7 @@ import urllib.request
 import webbrowser
 
 from core import domain, paths
+from core.version import __version__
 
 
 class OnboardingError(RuntimeError):
@@ -214,7 +215,13 @@ def load_device(config_dir):
     return config
 
 
-def verify_device(base, config, timeout=40, announce=None):
+def verify_device(base, config, timeout=40, announce=None, *, connector=False, expected_version=None):
+    path = '/mcp?' + urllib.parse.urlencode({'user': config['MESH_USER']})
+    headers = {}
+    if connector:
+        path = connector_url(base, config)[len(base):]
+    else:
+        headers['Authorization'] = 'Bearer ' + config['MESH_TOKEN']
     deadline = time.monotonic() + timeout
     last_error = 'Agent not connected'
     next_notice = 0
@@ -223,16 +230,21 @@ def verify_device(base, config, timeout=40, announce=None):
             announce('Проверяем реальный ответ MCP / Checking a real MCP response…')
             next_notice = time.monotonic() + 5
         try:
-            response = request_json(base, '/mcp?' + urllib.parse.urlencode({'user': config['MESH_USER']}),
+            response = request_json(base, path,
                 data={'jsonrpc': '2.0', 'id': secrets.randbelow(2**31), 'method': 'tools/call',
                       'params': {'name': 'mesh_status', 'arguments': {}}},
-                headers={'Authorization': 'Bearer ' + config['MESH_TOKEN']}, timeout=max(1, min(5, deadline-time.monotonic())))
+                headers=headers, timeout=max(1, min(5, deadline-time.monotonic())))
             result = response.get('result', {})
             text = '\n'.join(c.get('text', '') for c in result.get('content', []))
             if not result.get('isError') and 'NODE REACHABLE' in text:
-                return text
-            last_error = 'Agent has not answered the actual MCP call yet'
+                if expected_version is None or 'node_version: ' + expected_version in text.splitlines():
+                    return text
+                last_error = 'Running node has not reported installed version ' + expected_version
+            else:
+                last_error = 'Agent has not answered the actual MCP call yet'
         except OnboardingError as exc:
+            if connector and exc.status_code in {401, 403}:
+                raise OnboardingError('Ссылка устройства недействительна. Актуальная ссылка доступна в ' + base + '/account', exc.status_code) from None
             last_error = str(exc)
         if time.monotonic() >= deadline:
             raise OnboardingError(last_error + '. Check the agent service and agent.log; HTTP health alone is insufficient.')
@@ -246,6 +258,7 @@ def main(argv=None):
     parser.add_argument('--config-dir', default=paths.config_dir())
     parser.add_argument('--name', default=socket.gethostname())
     parser.add_argument('--timeout', type=int, default=None)
+    parser.add_argument('--verify-install', action='store_true', help='Check the connector and the installed node version.')
     parser.add_argument('--no-browser', action='store_true')
     parser.add_argument('--allow-local-http', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--result-file', help=argparse.SUPPRESS)
@@ -269,7 +282,9 @@ def main(argv=None):
             config = load_device(args.config_dir)
             # Stored identity wins over a machine-wide default on status/link.
             base = gateway_url(config['MESH_PUBLIC_URL'], args.allow_local_http)
-            evidence = verify_device(base, config, timeout=args.timeout or 40, announce=announce_progress)
+            evidence = verify_device(base, config, timeout=args.timeout or 40, announce=announce_progress,
+                                     connector=args.action == 'link' or args.verify_install,
+                                     expected_version=__version__ if args.verify_install else None)
             print('CONNECTED — real MCP response from ' + config['MESH_USER'] + '\n' + evidence)
             if args.action == 'link':
                 print('Private ChatGPT Server URL (No authentication):\n' + connector_url(base, config))

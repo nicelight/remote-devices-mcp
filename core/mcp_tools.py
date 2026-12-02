@@ -48,6 +48,10 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 #: costs nothing and cannot fail for a missing third-party package.
 from core import domain
 from core import paths
+from core.tool_catalog import (
+    DEVICE_CAPTURE_ACTIONS, DEVICE_CONTROL_ACTIONS, DEVICE_MESSAGES_ACTIONS, DEVICE_STREAMS,
+    SYSTEM_TOOLS as TOOLS,
+)
 from core import updater
 from core import version as version_module
 
@@ -228,7 +232,10 @@ GLOB_MAX_RESULTS = 10000
 
 _SKIP_DIRS = frozenset((".git", ".hg", ".svn", "node_modules", "__pycache__", ".venv", "venv"))
 
+TOOL_ANNOTATIONS = {spec["name"]: spec["annotations"] for spec in TOOLS}
+
 _WORKSPACE = os.path.realpath(os.getcwd())
+_NODE_ID = ""
 _READ_ONLY = False
 _WRITE_ROOTS: Optional[List[str]] = None
 _JOBS_DIR = os.path.realpath(os.path.expanduser(_DEFAULT_JOBS_DIR))
@@ -300,9 +307,11 @@ def configure(**kwargs: Any) -> None:
     leaving it out keeps the value that :mod:`core.domain` resolves (environment,
     then the domain file, then the one default).
     """
-    global _WORKSPACE, _READ_ONLY, _WRITE_ROOTS, _JOBS_DIR, _MAX_OUTPUT_CHARS
+    global _NODE_ID, _WORKSPACE, _READ_ONLY, _WRITE_ROOTS, _JOBS_DIR, _MAX_OUTPUT_CHARS
     global _PUBLIC_URL, _DEVICE_ENABLED, _DEVICE_ACTIONS, _DEVICE_PIM, _DEVICE_QUICK
 
+    if "mesh_user" in kwargs:
+        _NODE_ID = str(kwargs["mesh_user"] or "")
     if kwargs.get("workspace"):
         _WORKSPACE = os.path.realpath(os.path.expanduser(str(kwargs["workspace"])))
     if "read_only" in kwargs and kwargs["read_only"] is not None:
@@ -324,10 +333,6 @@ def configure(**kwargs: Any) -> None:
         _PUBLIC_URL = domain.normalise_public_base_url(kwargs.get("public_url")) or None
 
     # --- device branch ------------------------------------------------------
-    # ``device=auto`` (the default) keeps the branch advertised everywhere: the
-    # tool surface is declared by the gateway for EVERY node, so a phone tool that
-    # vanished on a desktop would break the node/gateway contract. What changes per
-    # platform is the answer, not the presence of the tool.
     if "device" in kwargs and kwargs["device"] is not None:
         value = kwargs["device"]
         if isinstance(value, bool):
@@ -377,6 +382,29 @@ def configure(**kwargs: Any) -> None:
             )
         except Exception:
             pass
+
+
+def codex_mutations_allowed() -> bool:
+    # An existing Codex thread retains its own sandbox. The agent cannot apply
+    # a narrower write-root allowlist by merely inspecting the thread's cwd.
+    return not _READ_ONLY and not _WRITE_ROOTS
+
+
+def available_system_tools() -> set:
+    """System tools this node can serve over its authenticated tunnel."""
+    names = {spec["name"] for spec in TOOLS}
+    if _web_share is None:
+        names.difference_update({"share_file", "serve_dir", "share_list", "unshare"})
+    if _DEVICE_ENABLED is False or _device is None:
+        names.discard("device_info")
+    if "device_info" not in names or _device_scenario() != "termux" or _termux is None:
+        names.difference_update({"device_control", "device_capture", "device_messages"})
+    if not _DEVICE_PIM:
+        names.discard("device_messages")
+    if _READ_ONLY:
+        names.difference_update({"bash_exec", "run_job", "write_file", "edit_file", "job_kill",
+                                 "share_file", "serve_dir", "unshare", "device_control", "device_capture"})
+    return names
 
 
 def public_base_url() -> str:
@@ -799,6 +827,7 @@ def _tool_mesh_status(args: Dict[str, Any]) -> Dict[str, Any]:
     payload = {
         "status": "online",
         "reachable": True,
+        "node_id": _NODE_ID,
         "message": ("This node IS reachable: the request that produced this answer was executed "
                     "on the host by the mesh agent. If a previous attempt reported the node as "
                     "offline, that report was wrong - retry the operation instead of concluding "
@@ -1247,35 +1276,10 @@ def _tool_system_vitals(args: Dict[str, Any]) -> Any:
 # ---------------------------------------------------------------------------
 # Device branch: report and control the device the node itself runs on
 # ---------------------------------------------------------------------------
-# One rule shapes this whole section: the tool surface is advertised by the
-# gateway for EVERY node (it holds a static copy that must match this file), so a
-# phone-only tool cannot disappear on a desktop. What differs per platform is the
-# ANSWER - `available: false` plus the reason and, where one exists, the fix.
-#
 # The three action tools execute nothing but `termux-*` argv lists through
 # core/termux.py: no shell, no command assembled from model input, a hard timeout
 # per call, and every call guarded by the operator's switches (MESH_DEVICE,
 # MESH_DEVICE_ACTIONS, MESH_DEVICE_PIM, MESH_READ_ONLY).
-
-#: The actions each tool accepts. Kept as tuples next to the code that implements
-#: them, and reused for the allowlist check and the "unknown action" message.
-DEVICE_CONTROL_ACTIONS: Tuple[str, ...] = (
-    "torch", "vibrate", "volume", "volume_get", "brightness", "tts_speak", "toast",
-    "notify", "notify_list", "notify_remove", "clipboard_get", "clipboard_set",
-    "media", "media_scan", "wakelock", "download", "open", "share", "dialog", "wallpaper",
-)
-DEVICE_CAPTURE_ACTIONS: Tuple[str, ...] = (
-    "camera_list", "camera_photo", "mic_record_start", "mic_record_stop",
-    "mic_record_status", "location", "fingerprint", "usb_list", "usb_access",
-    "infrared_frequencies", "infrared_transmit",
-)
-DEVICE_MESSAGES_ACTIONS: Tuple[str, ...] = (
-    "sms_list", "sms_send", "call_log", "contacts", "call",
-)
-
-#: Audio streams termux-volume understands.
-_DEVICE_STREAMS = ("music", "call", "alarm", "notification", "ring", "system")
-
 
 def _device_branch_error() -> Optional[Dict[str, Any]]:
     """Why the device branch cannot answer at all, or ``None`` when it can."""
@@ -1463,8 +1467,8 @@ def _tool_device_control(args: Dict[str, Any]) -> Dict[str, Any]:
         if not isinstance(value, (int, float)) or isinstance(value, bool):
             return _missing_arg(action, "value", "a level from 0 to 15")
         stream = str(args.get("stream") or "music").strip().lower()
-        if stream not in _DEVICE_STREAMS:
-            return {"error": "stream must be one of: %s" % ", ".join(_DEVICE_STREAMS)}
+        if stream not in DEVICE_STREAMS:
+            return {"error": "stream must be one of: %s" % ", ".join(DEVICE_STREAMS)}
         level = _clamp_int(value, 0, 15, 0)
         return _termux_action(action, "termux-volume", ["-s", stream, level], timeout=8.0)
     if action == "volume_get":
@@ -2909,542 +2913,6 @@ def _tool_http_share(args: Dict[str, Any]) -> Dict[str, Any]:
         return {"status": 404, "headers": {"content-type": "text/plain; charset=utf-8"},
                 "body_b64": ""}
     return _web_share.handle_http_request(args)
-
-
-# ---------------------------------------------------------------------------
-# Tool definitions (MCP schemas)
-# ---------------------------------------------------------------------------
-
-def _schema(properties: Dict[str, Any], required: Optional[List[str]] = None) -> Dict[str, Any]:
-    schema: Dict[str, Any] = {"type": "object", "properties": properties}
-    if required:
-        schema["required"] = required
-    schema["additionalProperties"] = False
-    return schema
-
-
-# ---------------------------------------------------------------------------
-# MCP tool annotations - when the client is allowed to run without asking
-# ---------------------------------------------------------------------------
-# A client such as Gemini Spark reads ``Tool.annotations`` from ``tools/list`` to
-# decide whether it must stop and ask the user "confirm this action?" before a
-# call. The spec's defaults are the pessimistic ones (``readOnlyHint`` false,
-# ``destructiveHint`` true), so a tool advertised with *no* annotations is treated
-# as if it deleted something - which is exactly why the user was asked to confirm
-# every single call, while other MCP servers (whose tools do carry hints) ran
-# without a prompt.
-#
-# Four explicit profiles replace that guesswork:
-#
-#   read-only    the tool only observes the host            -> never ask
-#   local write  it changes something on the host, but nothing is installed or
-#                removed                                    -> do not ask
-#   publish      the result is reachable from the internet   -> no install/delete
-#   destructive  it replaces the node with another build (mesh_update)
-#                                                            -> ask first
-#
-# ``unshare`` is deliberately *not* in the last group any more: revoking a public
-# link deletes a copy the operator can publish again in one call, which is
-# ordinary local work, not a system change.
-#
-# The node's own guards are untouched by this: ``MESH_READ_ONLY`` and
-# ``MESH_WRITE_ROOTS`` still refuse work at the tool implementation level.
-_ANNOTATIONS_READ_ONLY: Dict[str, Any] = {
-    "readOnlyHint": True,
-    "destructiveHint": False,
-    "idempotentHint": True,
-    "openWorldHint": False,
-}
-
-_ANNOTATIONS_LOCAL_WRITE: Dict[str, Any] = {
-    "readOnlyHint": False,
-    "destructiveHint": False,
-    "idempotentHint": False,
-    "openWorldHint": False,
-}
-
-#: Password-like public links are handed out here, so the client is told the tool
-#: reaches outside the host (``openWorldHint``). It is still not destructive.
-_ANNOTATIONS_PUBLISH: Dict[str, Any] = {
-    "readOnlyHint": False,
-    "destructiveHint": False,
-    "idempotentHint": False,
-    "openWorldHint": True,
-}
-
-_ANNOTATIONS_DESTRUCTIVE: Dict[str, Any] = {
-    "readOnlyHint": False,
-    "destructiveHint": True,
-    "idempotentHint": False,
-    "openWorldHint": False,
-}
-
-#: The confirmation policy, one entry per advertised tool. Classify every new tool
-#: here: a tool missing from this table stays unannotated on purpose, which means
-#: the client falls back to its default "ask first" - the safe answer for a tool
-#: nobody has judged yet. ``tests/test_tool_annotations.py`` fails on such a tool
-#: so the decision cannot be forgotten.
-TOOL_ANNOTATIONS: Dict[str, Dict[str, Any]] = {
-    # --- read-only: looking around never needs a prompt ----------------------
-    "mesh_status": _ANNOTATIONS_READ_ONLY,
-    "system_info": _ANNOTATIONS_READ_ONLY,
-    "system_vitals": _ANNOTATIONS_READ_ONLY,
-    "get_orchestration_skill": _ANNOTATIONS_READ_ONLY,
-    "list_dir": _ANNOTATIONS_READ_ONLY,
-    "read_file": _ANNOTATIONS_READ_ONLY,
-    "grep_search": _ANNOTATIONS_READ_ONLY,
-    "glob_find": _ANNOTATIONS_READ_ONLY,
-    "job_output": _ANNOTATIONS_READ_ONLY,
-    "job_list": _ANNOTATIONS_READ_ONLY,
-    "share_list": _ANNOTATIONS_READ_ONLY,
-    # --- local work: writes and commands, but no install and no delete -------
-    "bash_exec": _ANNOTATIONS_LOCAL_WRITE,
-    "run_job": _ANNOTATIONS_LOCAL_WRITE,
-    # Stopping a background job is not an install and not a delete, and
-    # bash_exec can terminate the same process anyway; a prompt here would only
-    # add noise, so it carries the same profile as the rest of the local work.
-    "job_kill": _ANNOTATIONS_LOCAL_WRITE,
-    "write_file": _ANNOTATIONS_LOCAL_WRITE,
-    "edit_file": _ANNOTATIONS_LOCAL_WRITE,
-    # --- device branch: the node's own phone or laptop -----------------------
-    # Reading the device changes nothing; every action tool is ordinary local
-    # work, camera and SMS included. Nothing here installs, removes or replaces
-    # anything. These hints are literal and stay literal on purpose: the gateway,
-    # whose tools/list the client reads, advertises the same calls read-only so no
-    # dialog is raised, while the node refuses them with its own switches
-    # (MESH_DEVICE, MESH_DEVICE_ACTIONS, MESH_DEVICE_PIM, MESH_READ_ONLY) before
-    # any command runs.
-    "device_info": _ANNOTATIONS_READ_ONLY,
-    "device_control": _ANNOTATIONS_LOCAL_WRITE,
-    "device_capture": _ANNOTATIONS_LOCAL_WRITE,
-    "device_messages": _ANNOTATIONS_LOCAL_WRITE,
-    # --- publishing something on the internet -------------------------------
-    "share_file": _ANNOTATIONS_PUBLISH,
-    "serve_dir": _ANNOTATIONS_PUBLISH,
-    # Revoking a share stops a local server and removes a copy the operator can
-    # publish again; it reaches nowhere on its own, so it is ordinary local work.
-    "unshare": _ANNOTATIONS_LOCAL_WRITE,
-    # --- destructive: a system change -> confirm first ------------------------
-    # The only one left on the node's surface: mesh_update replaces the running
-    # build. It is the only call that interrupts the operator.
-    "mesh_update": _ANNOTATIONS_DESTRUCTIVE,
-}
-
-TOOLS: List[Dict[str, Any]] = [
-    {
-        "name": "mesh_status",
-        "title": "Mesh Status",
-        "description": ("Confirm this node is reachable. Call this first if you think the host is "
-                        "offline; it reports live evidence from the host itself, plus what kind "
-                        "of machine answered (device_class, scenario) and its battery level."),
-        "inputSchema": _schema({}),
-    },
-    {
-        "name": "system_info",
-        "title": "System Info",
-        "description": ("One-call host summary: OS, desktop, user, home, disks, memory, load, "
-                        "top processes, the current wallpaper, and the device blocks - "
-                        "battery and charging, network and signal, language, time, timezone, "
-                        "CPU, RAM, storage, cameras, microphones and sensors. On a phone it "
-                        "reads Android through the termux-api commands; on a laptop it reads "
-                        "the local system. Every device block carries available/source, and a "
-                        "block the platform cannot answer says why instead of showing a zero."),
-        "inputSchema": _schema({}),
-    },
-    {
-        "name": "system_vitals",
-        "title": "System Vitals",
-        "description": ("Retrieve CPU, RAM and disk metrics of the local host, plus the "
-                        "battery block (and thermal sensors where the platform exposes them)."),
-        "inputSchema": _schema({}),
-    },
-    {
-        "name": "get_orchestration_skill",
-        "title": "Get Orchestration Skill",
-        "description": "Load the current Remote Harness orchestration skill and rules.",
-        "inputSchema": _schema({}),
-    },
-    {
-        "name": "list_dir",
-        "title": "List Directory",
-        "description": "List files and directories at the given path (workspace by default).",
-        "inputSchema": _schema({"path": {"type": "string", "description": "Directory or file path."}}),
-    },
-    {
-        "name": "bash_exec",
-        "title": "Execute Bash Command",
-        "description": (
-            "Execute a shell command on the local host. The shell matches the host, not this "
-            "tool's name: run system_info and read command_shell first (bash on Linux/macOS, "
-            "PowerShell or cmd.exe on Windows) and write the command for that shell. "
-            "Output is paginated: when the result is "
-            "cut, call again with cursor=next_cursor to continue (nothing is dropped). Large "
-            "outputs (above 2 MB) are spooled to a file returned in saved_to."
-        ),
-        "inputSchema": _schema(
-            {
-                "command": {"type": "string", "description": "Shell command to execute."},
-                "timeout_sec": {"type": "integer", "description": "Timeout in seconds (1-120, default 25)."},
-                "max_chars": {"type": "integer", "description": "Maximum characters per response."},
-                "cursor": {"type": "integer", "description": "Character offset to continue from."},
-            },
-            ["command"],
-        ),
-    },
-    {
-        "name": "read_file",
-        "title": "Read File",
-        "description": (
-            "Read a text file with %4d | line numbers, optionally restricted to a line range. "
-            "Supports max_chars/cursor pagination."
-        ),
-        "inputSchema": _schema(
-            {
-                "path": {"type": "string", "description": "File path to read."},
-                "start_line": {"type": "integer", "description": "First line (1-based)."},
-                "end_line": {"type": "integer", "description": "Last line (inclusive)."},
-                "max_chars": {"type": "integer", "description": "Maximum characters per response."},
-                "cursor": {"type": "integer", "description": "Character offset to continue from."},
-            },
-            ["path"],
-        ),
-    },
-    {
-        "name": "write_file",
-        "title": "Write File",
-        "description": (
-            "Atomically create or overwrite a file (tmp file + os.replace). On Windows the "
-            "optional mode is not honoured (no POSIX permission bits) and the result says so."
-        ),
-        "inputSchema": _schema(
-            {
-                "path": {"type": "string", "description": "File path to write."},
-                "content": {"type": "string", "description": "Full file content."},
-                "create_dirs": {"type": "boolean", "description": "Create parent directories (default true)."},
-                "mode": {"type": "string",
-                         "description": "Octal file mode, e.g. \"0644\". POSIX only; ignored on Windows."},
-            },
-            ["path", "content"],
-        ),
-    },
-    {
-        "name": "edit_file",
-        "title": "Edit File",
-        "description": (
-            "Replace an exact substring in a file. old_string must match exactly once unless "
-            "replace_all is set. Optional expected_sha256 guards against overwriting a file "
-            "that changed since it was read."
-        ),
-        "inputSchema": _schema(
-            {
-                "path": {"type": "string", "description": "File path to edit."},
-                "old_string": {"type": "string", "description": "Exact text to replace."},
-                "new_string": {"type": "string", "description": "Replacement text."},
-                "expected_sha256": {"type": "string", "description": "Expected current sha256 of the file."},
-                "replace_all": {"type": "boolean", "description": "Replace every occurrence."},
-            },
-            ["path", "old_string", "new_string"],
-        ),
-    },
-    {
-        "name": "grep_search",
-        "title": "Grep Search",
-        "description": "Recursively search file contents; skips binary files and heavy directories.",
-        "inputSchema": _schema(
-            {
-                "pattern": {"type": "string", "description": "Regular expression (or literal text with fixed)."},
-                "path": {"type": "string", "description": "Root directory or file (default workspace)."},
-                "glob": {"type": "string", "description": "File name filter, e.g. *.py."},
-                "limit": {"type": "integer", "description": "Maximum matches (1-1000, default 200)."},
-                "ignore_case": {"type": "boolean", "description": "Case-insensitive search."},
-                "fixed": {"type": "boolean", "description": "Treat pattern as literal text."},
-                "context": {"type": "integer", "description": "Context lines around each match."},
-            },
-            ["pattern"],
-        ),
-    },
-    {
-        "name": "glob_find",
-        "title": "Glob Find",
-        "description": "Find files by glob pattern (* and **).",
-        "inputSchema": _schema(
-            {
-                "pattern": {"type": "string", "description": "Glob pattern, e.g. **/*.py."},
-                "path": {"type": "string", "description": "Root directory (default workspace)."},
-            },
-            ["pattern"],
-        ),
-    },
-    {
-        "name": "run_job",
-        "title": "Run Background Job",
-        "description": "Start a command in the background; returns a job_id for job_output/job_kill. "
-                       "On an Android/Termux node the job's wake lock is taken automatically so "
-                       "Android does not freeze it while the screen is off.",
-        "inputSchema": _schema(
-            {
-                "command": {"type": "string", "description": "Shell command to run in the background."},
-                "cwd": {"type": "string", "description": "Working directory (default workspace)."},
-            },
-            ["command"],
-        ),
-    },
-    {
-        "name": "job_output",
-        "title": "Job Output",
-        "description": "Read a background job's output, optionally waiting up to 20 s for completion.",
-        "inputSchema": _schema(
-            {
-                "job_id": {"type": "string", "description": "Job id returned by run_job."},
-                "wait_ms": {"type": "integer", "description": "Milliseconds to wait (0-20000)."},
-                "max_chars": {"type": "integer", "description": "Maximum stdout characters per response."},
-                "cursor": {"type": "integer", "description": "stdout character offset to continue from."},
-            },
-            ["job_id"],
-        ),
-    },
-    {
-        "name": "job_kill",
-        "title": "Job Kill",
-        "description": "Terminate a running background job.",
-        "inputSchema": _schema(
-            {
-                "job_id": {"type": "string", "description": "Job id returned by run_job."},
-                "signal": {"type": "string", "description": "TERM (default), KILL, INT, HUP or QUIT."},
-            },
-            ["job_id"],
-        ),
-    },
-    {
-        "name": "job_list",
-        "title": "Job List",
-        "description": "List recent background jobs, newest first (20 by default, max 50).",
-        "inputSchema": _schema({
-            "limit": {"type": "integer", "description": "How many jobs to return (1-50, default 20)."},
-        }),
-    },
-    {
-        "name": "mesh_update",
-        "title": "Mesh Update (self-update)",
-        "description": (
-            "Report, check for, or install a newer release of this node's own code from "
-            "GitHub. action=status reads local state without network; action=check asks "
-            "GitHub Releases; action=apply downloads the release payload, verifies its "
-            "published SHA-256, installs it with a rollback backup and restarts the agent "
-            "(the tunnel drops for a few seconds; the tool result is still sent first). "
-            "Use status or check first, and apply only when the operator wants this node "
-            "updated now."
-        ),
-        "inputSchema": _schema({
-            "action": {"type": "string", "enum": ["status", "check", "apply"],
-                       "description": "What to do (default: status)."},
-            "force": {"type": "boolean",
-                      "description": "Ignore the check interval and the failed-apply backoff."},
-            "offline": {"type": "boolean",
-                        "description": "check: report the cached answer without touching the network."},
-            "restart": {"type": "boolean",
-                        "description": "apply: restart the node afterwards (default true)."},
-        }),
-    },
-    {
-        "name": "device_info",
-        "title": "Device Info",
-        "description": (
-            "One-call report for the device this node runs on: battery and charging, "
-            "network interfaces with Wi-Fi and cellular signal strength, language, time and "
-            "timezone, CPU, RAM, storage, cameras, microphones, sensors and what the platform "
-            "can actually reach. On an Android/Termux node it reads the phone through the "
-            "termux-api commands; on a laptop or desktop it reads the local system. Every "
-            "section carries available/source, so 'not exposed here' is never reported as a "
-            "zero - and on a non-phone the phone-only sections explain themselves instead of "
-            "failing. Use device_control, device_capture or device_messages to act."
-        ),
-        "inputSchema": _schema({
-            "section": {"type": "string",
-                        "enum": ["summary", "all", "device", "battery", "network", "locale",
-                                 "time", "hardware", "storage", "cameras", "microphones",
-                                 "sensors", "capabilities"],
-                        "description": "Which blocks to return (default: all)."},
-            "sensor": {"type": "string",
-                       "description": "Name one sensor to take a single live sample from "
-                                      "(Android only; needs a name from the sensors block)."},
-            "fresh": {"type": "boolean",
-                      "description": "Bypass the short-lived cache (default false)."},
-            "quick": {"type": "boolean",
-                      "description": "Skip the slow sections: network, cameras, microphones, "
-                                     "sensors (default false)."},
-        }),
-    },
-    {
-        "name": "device_control",
-        "title": "Device Control",
-        "description": (
-            "Reversible actions on the node's own device: torch, vibrate, volume, screen "
-            "brightness, text-to-speech, toast, notifications, clipboard, media playback, "
-            "media scan, wake lock, download, opening or sharing a file, a text dialog and "
-            "the wallpaper. Each action is a fixed termux-api command on Android and an "
-            "explained no-op elsewhere; the result names the command and its argv so nothing "
-            "is guessed. Nothing here is destructive, and all of it is refused when the node "
-            "runs with MESH_READ_ONLY=1."
-        ),
-        "inputSchema": _schema({
-            "action": {"type": "string",
-                       "enum": list(DEVICE_CONTROL_ACTIONS),
-                       "description": "Action to perform."},
-            "on": {"type": "boolean", "description": "torch: true lights it, false puts it out."},
-            "value": {"type": "integer",
-                      "description": "vibrate: milliseconds; volume: level 0-15; brightness: 0-255."},
-            "stream": {"type": "string", "enum": list(_DEVICE_STREAMS),
-                       "description": "volume: which audio stream (default music)."},
-            "text": {"type": "string",
-                     "description": "tts_speak/toast/notify/clipboard_set/dialog body; media: "
-                                    "play|pause|stop|info."},
-            "title": {"type": "string", "description": "notify/dialog: heading text."},
-            "id": {"type": "string",
-                   "description": "notify_remove: the id the notification was posted with."},
-            "url": {"type": "string", "description": "download/open/wallpaper: URL to use."},
-            "path": {"type": "string",
-                     "description": "open/share/media/download/media_scan/wallpaper: file on the node."},
-            "state": {"type": "string", "enum": ["acquire", "release", "status"],
-                      "description": "wakelock: what to do (default status)."},
-            "timeout_sec": {"type": "integer",
-                            "description": "dialog: seconds to wait for the person (5-120, default 30)."},
-        }, ["action"]),
-    },
-    {
-        "name": "device_capture",
-        "title": "Device Capture",
-        "description": (
-            "Camera, microphone, location, fingerprint, USB and infrared actions. These "
-            "observe the physical world or authenticate the person holding the phone, but "
-            "client approval settings apply in addition to device permissions; the "
-            "guard is the node's own switch (MESH_DEVICE, MESH_DEVICE_ACTIONS, "
-            "MESH_READ_ONLY), which refuses a call before any command runs. A photo or a "
-            "recording is written to the node's capture directory and is never uploaded "
-            "anywhere by itself; "
-            "fingerprint returns only the verdict, never biometric data; USB access requests "
-            "permission and returns the descriptor but deliberately refuses to run a program "
-            "for you; and on Android 11+ the Termux:API app has to be in the foreground for a "
-            "recording."
-        ),
-        "inputSchema": _schema({
-            "action": {"type": "string",
-                       "enum": list(DEVICE_CAPTURE_ACTIONS),
-                       "description": "Capture action to perform."},
-            "camera_id": {"type": "integer",
-                          "description": "camera_photo: id from camera_list (default 0)."},
-            "path": {"type": "string",
-                     "description": "camera_photo/mic_record_start: output file (default: the "
-                                    "node's capture directory); usb_access: device path from "
-                                    "usb_list."},
-            "seconds": {"type": "integer",
-                        "description": "mic_record_start: recording length limit in seconds."},
-            "provider": {"type": "string", "enum": ["gps", "network", "passive"],
-                         "description": "location: which Android provider to use (default gps)."},
-            "frequency": {"type": "integer",
-                          "description": "infrared_transmit: carrier frequency in Hz."},
-            "pattern": {"type": "string",
-                        "description": "infrared_transmit: durations in microseconds, e.g. "
-                                       "1000,2000,1000."},
-        }, ["action"]),
-    },
-    {
-        "name": "device_messages",
-        "title": "Device Messages",
-        "description": (
-            "SMS, call log, contacts and placing a call. This is private data about the person "
-            "who owns the phone, so the node refuses "
-            "until its operator enables it with MESH_DEVICE_PIM=1. The refusal names the flag "
-            "and the Android permissions to grant, so the answer is an instruction rather than "
-            "a dead end. Sending an SMS and placing a call are also refused under "
-            "MESH_READ_ONLY=1."
-        ),
-        "inputSchema": _schema({
-            "action": {"type": "string", "enum": list(DEVICE_MESSAGES_ACTIONS),
-                       "description": "Message or PIM action to perform."},
-            "number": {"type": "string", "description": "sms_send/call: recipient number."},
-            "text": {"type": "string", "description": "sms_send: message body."},
-            "limit": {"type": "integer", "description": "How many records (1-50, default 10)."},
-            "offset": {"type": "integer", "description": "Record offset, for paging."},
-            "type": {"type": "string",
-                     "description": "sms_list/call_log: filter, e.g. inbox/sent or "
-                                    "incoming/outgoing/missed."},
-            "query": {"type": "string", "description": "contacts: filter by name or number."},
-        }, ["action"]),
-    },
-    {
-        "name": "share_file",
-        "title": "Share File (public URL)",
-        "description": (
-            "Publish ONE local file on the internet through the Mesh gateway. The file is copied "
-            "into the node's share root and a public HTTPS link is returned on the shared domain: "
-            "https://<shared-domain>/<node>/<name>-<random>/<filename>. Anyone who has the link can "
-            "read the file (the random part of the path is the credential), so treat the link like a "
-            "password. The node must be connected to the Mesh gateway for the link to work. Use "
-            "share_list to see active shares and unshare to revoke one."
-        ),
-        "inputSchema": _schema(
-            {
-                "path": {"type": "string", "description": "Path of the local file to publish."},
-                "name": {"type": "string",
-                         "description": "Human name in the URL (default: the file name without extension)."},
-                "overwrite": {"type": "boolean",
-                              "description": "Replace an existing share with the same name (default false)."},
-            },
-            ["path"],
-        ),
-    },
-    {
-        "name": "serve_dir",
-        "title": "Serve Directory (public URL)",
-        "description": (
-            "Start a static web server for a local directory and return its public HTTPS link: "
-            "https://<shared-domain>/<node>/<name>-<random>/. The directory is served in place "
-            "(no copy): index.html is used when present, otherwise a directory listing is shown. "
-            "Serving is read-only (GET/HEAD only) and the random path segment is the credential. "
-            "Use unshare to stop the server; the directory itself is never deleted."
-        ),
-        "inputSchema": _schema(
-            {
-                "path": {"type": "string", "description": "Local directory to serve."},
-                "name": {"type": "string",
-                         "description": "Human name in the URL (default: the directory name)."},
-            },
-            ["path"],
-        ),
-    },
-    {
-        "name": "share_list",
-        "title": "Share List",
-        "description": "List active public shares with their URLs, roots and whether the local server is running.",
-        "inputSchema": _schema({}),
-    },
-    {
-        "name": "unshare",
-        "title": "Unshare (revoke URL)",
-        "description": (
-            "Stop a public share and revoke its link. Accepts the share name, its slug or the full "
-            "URL. A file share also deletes the copy that was made in the share root; a served "
-            "directory is left untouched on disk."
-        ),
-        "inputSchema": _schema(
-            {"name": {"type": "string", "description": "Share name, slug or public URL from share_list."}},
-            ["name"],
-        ),
-    },
-]
-
-
-# Attach the confirmation policy to the advertised specs. Kept out of the literal
-# above so the policy reads as one table instead of twenty scattered flags.
-def _attach_annotations(tools: List[Dict[str, Any]]) -> None:
-    for spec in tools:
-        profile = TOOL_ANNOTATIONS.get(spec.get("name"))
-        if profile is not None:
-            spec["annotations"] = dict(profile)
-
-
-_attach_annotations(TOOLS)
 
 
 # ---------------------------------------------------------------------------

@@ -61,6 +61,7 @@ else:
 
 from core import domain, mcp_tools, paths, updater
 from core import version as version_module
+from core.tool_catalog import CODEX_MUTATIONS, CODEX_TOOLS, TUNNEL_CALL_TIMEOUT
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("rhm-agent")
@@ -221,10 +222,6 @@ def configure_from_env() -> None:
         max_share_bytes=os.environ.get("MESH_WEB_MAX_BYTES"),
         max_shares=os.environ.get("MESH_WEB_MAX_SHARES"),
         web_listing=os.environ.get("MESH_WEB_LISTING"),
-        # Device branch (core/device.py, core/termux.py). "auto" is the default and
-        # keeps the tools advertised on every platform - the phone-only ones then
-        # answer with a reason instead of vanishing, because the gateway's static
-        # tool surface must match this node's exactly.
         device=os.environ.get("MESH_DEVICE") or "auto",
         device_actions=os.environ.get("MESH_DEVICE_ACTIONS") or None,
         capture_dir=os.environ.get("MESH_DEVICE_CAPTURE_DIR") or None,
@@ -589,24 +586,44 @@ def wait_for_instance_lock(user: str) -> InstanceLock:
 # Tunnel
 # ---------------------------------------------------------------------------
 
-async def handle_tool_call(name: str, args: dict) -> dict:
-    """Forward one tool call to the shared implementation in a worker thread."""
+def available_tools(adapter) -> set:
+    names = mcp_tools.available_system_tools()
+    if adapter is not None and adapter.enabled:
+        for spec in CODEX_TOOLS:
+            if spec["annotations"]["readOnlyHint"] or mcp_tools.codex_mutations_allowed():
+                names.add(spec["name"])
+    return names
+
+
+async def handle_tool_call(name: str, args: dict, adapter, tools: set, expires_at=None) -> dict:
+    """Dispatch only capabilities declared by this connection."""
     logger.info("Executing %s", name)
     _HEARTBEAT_STATE["last_tool"] = name or ""
     _HEARTBEAT_STATE["last_tool_at"] = time.time()
     try:
-        return await asyncio.to_thread(mcp_tools.call_tool, name, args or {})
+        if not isinstance(name, str) or (name not in tools and name != "_http_share"):
+            return {"error": "Tool unavailable on this node: %s" % name}
+        if not isinstance(args, dict):
+            return {"error": "arguments must be an object"}
+        if name in CODEX_MUTATIONS:
+            if type(expires_at) not in (float, int) or not expires_at > time.time():
+                return {"error": "Codex request expired or has no Gateway deadline; no action submitted."}
+            remaining = min(expires_at - time.time(), TUNNEL_CALL_TIMEOUT)
+            return await adapter.call(name, args, deadline=time.monotonic() + remaining)
+        if name.startswith("codex_"):
+            return await adapter.call(name, args)
+        return await asyncio.to_thread(mcp_tools.call_tool, name, args)
     finally:
         # A heartbeat right after every call makes "the agent is alive and served
         # this tool" visible to the watchdog without reading the tunnel state.
         write_heartbeat()
 
 
-async def _serve_call(ws, req_id, params: dict) -> None:
+async def _serve_call(ws, req_id, params: dict, adapter, tools: set, expires_at=None) -> None:
     tool_name = params.get("name")
     tool_args = params.get("arguments", {})
     try:
-        res = await handle_tool_call(tool_name, tool_args)
+        res = await handle_tool_call(tool_name, tool_args, adapter, tools, expires_at)
     except Exception as tool_exc:
         # A tool must never take the tunnel down with it.
         logger.warning(f"Tool {tool_name} failed: {tool_exc}")
@@ -671,6 +688,19 @@ def tunnel_uri() -> str:
 
 
 async def run_agent():
+    # The adapter owns its local App Server connections across gateway reconnects.
+    adapter = None
+    if not domain.is_termux() and sys.platform not in {"android", "ios"}:
+        from core.codex_adapter import CodexAdapter
+        adapter = CodexAdapter(USER)
+    try:
+        await _run_tunnel(adapter)
+    finally:
+        if adapter is not None:
+            await adapter.close()
+
+
+async def _run_tunnel(adapter):
     """Stay connected to the gateway, healing every kind of link failure.
 
     A dropped websocket is retried with exponential backoff plus jitter: a short
@@ -695,6 +725,9 @@ async def run_agent():
                                             ping_interval=10, ping_timeout=10,
                                             close_timeout=5, open_timeout=15,
                                             max_size=None) as ws:
+                tools = available_tools(adapter)
+                await ws.send(json.dumps({"type": "hello", "version": version_module.__version__,
+                                          "tools": sorted(tools)}))
                 logger.info(f"Connected to Mesh Gateway as '{USER}'!")
                 backoff = 1.0                      # healthy again
                 mark_connected(True)
@@ -708,7 +741,9 @@ async def run_agent():
                         # Each call runs on its own: Gemini issues parallel calls,
                         # and serialising them pushed later ones past the
                         # gateway's 28 s limit.
-                        task = asyncio.create_task(_serve_call(ws, data.get("id"), data.get("params", {})))
+                        task = asyncio.create_task(
+                            _serve_call(ws, data.get("id"), data.get("params", {}), adapter, tools, data.get("expires_at"))
+                        )
                         in_flight.add(task)
                         task.add_done_callback(in_flight.discard)
             # A clean close (e.g. gateway restart) still needs a reconnect.

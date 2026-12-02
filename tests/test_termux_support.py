@@ -237,10 +237,29 @@ try:  # the node's one external dependency; without it the installer tries the n
 except Exception:  # pragma: no cover - depends on how the suite was installed
     HAS_WEBSOCKETS = False
 
-#: The answer the shimmed gateway gives to /api/register.
-REGISTRATION_JSON = '{"username": "pixel7pro", "token": "tok-termux-e2e"}'
-#: The MCP link the installer must print and copy.
-EXPECTED_URL = "https://mesh.example.com/sse?user=pixel7pro&token=tok-termux-e2e"
+EXPECTED_URL = "https://mesh.example.com/mcp?user=pixel7pro&token=lk_termux_e2e"
+
+
+def _onboarding_cli_for_phone():
+    """Run real onboarding and config writes against a simulated Gateway."""
+    from core import onboarding
+
+    def request(base, path, *, data=None, headers=None, timeout=35):
+        assert base == "https://mesh.example.com"
+        if path == "/v1/devices/pair":
+            assert data["hostname"] == "pixel7pro"
+            return {"pair_code": "LOCAL", "device_secret": "test-secret", "expires_in": 60}
+        if path == "/v1/devices/pair/LOCAL":
+            assert headers["X-Pair-Secret"] == "test-secret"
+            return {"status": "approved", "username": "pixel7pro", "token": "tok-termux-e2e",
+                    "link_key": "lk_termux_e2e"}
+        assert path == "/mcp?user=pixel7pro&token=lk_termux_e2e"
+        assert "Authorization" not in headers
+        assert data["method"] == "tools/call" and data["params"]["name"] == "mesh_status"
+        return {"result": {"isError": False, "content": [{"type": "text", "text": "[NODE REACHABLE]\nnode_version: " + onboarding.__version__}]}}
+
+    onboarding.request_json = request
+    return onboarding.main([*sys.argv[1:], "--no-browser"])
 
 
 def _posix(path) -> str:
@@ -270,8 +289,16 @@ def fake_phone(tmp_path):
     log = tmp_path / "shim.log"
     clipboard = tmp_path / "clipboard.txt"
 
-    # The interpreter itself: the real one, reached through a Termux-style name.
-    _shim(shim, "python3", 'exec "%s" "$@"\n' % _posix(sys.executable))
+    # Only the Gateway transport is replaced. Pairing, status and writing the
+    # connector link all run through the normal onboarding CLI.
+    interpreter = _posix(sys.executable)
+    _shim(shim, "python3",
+          'if [ "$1 $2 $3" = "-u -m core.onboarding" ]; then\n'
+          '  shift 3\n'
+          f'  exec "{interpreter}" -c "from tests.test_termux_support import _onboarding_cli_for_phone; '
+          'raise SystemExit(_onboarding_cli_for_phone())" "$@"\n'
+          'fi\n'
+          f'exec "{interpreter}" "$@"\n')
     # pkg: records what the installer asks for. It must never see python3-pip.
     _shim(shim, "pkg", 'echo "pkg $*" >> "%s"\nexit 0\n' % _posix(log))
     # Android properties: the device model is the node name.
@@ -281,17 +308,11 @@ def fake_phone(tmp_path):
           '  ro.build.version.release) echo "14" ;;\n'
           '  *) echo "" ;;\n'
           'esac\nexit 0\n')
-    # The gateway: registration only. The node code already sits in the checkout,
-    # so no download is attempted. A `-w` request is the standalone health probe,
-    # which asks for an HTTP status and must see 200.
-    _shim(shim, "curl",
-          'case "$*" in\n'
-          '  *-w*) echo "200" ;;\n'
-          "  *) echo '%s' ;;\n"
-          'esac\nexit 0\n' % REGISTRATION_JSON)
+    # Local client dependencies and curl probes never need a real network.
+    _shim(shim, "curl", 'case "$*" in *-w*) echo "200";; esac\nexit 0\n')
     _shim(shim, "termux-clipboard-set", 'cat > "%s"\n' % _posix(clipboard))
     # termux-services and the process check: runit "supervises" the node.
-    for name in ("sv", "runsvdir", "sv-enable", "service-daemon", "pgrep", "pkill"):
+    for name in ("sv", "runsvdir", "sv-enable", "service-daemon", "pgrep", "pkill", "nohup"):
         _shim(shim, name, "exit 0\n")
 
     return {"home": home, "prefix": prefix, "shim": shim, "log": log,
@@ -347,7 +368,8 @@ def test_a_full_termux_install_lays_out_runit_and_the_boot_entry(fake_phone):
     env_text = agent_env.read_text(encoding="utf-8")
     assert "MESH_USER=pixel7pro" in env_text
     assert "MESH_TOKEN=tok-termux-e2e" in env_text
-    assert "MESH_GATEWAY=mesh.example.com" in env_text
+    assert "MESH_LINK_KEY=lk_termux_e2e" in env_text
+    assert "MESH_PUBLIC_URL=https://mesh.example.com" in env_text
 
     # The launcher: absolute interpreter, the node module, the stored environment.
     launcher = config_dir / "rhm-agent.sh"
@@ -480,8 +502,9 @@ def test_a_bootstrap_that_downloads_nothing_stops_before_writing_anything(fake_p
     output = result.stdout + result.stderr
 
     assert result.returncode != 0
-    assert "Could not download the node code" in output
+    assert "Could not download: core/__init__.py" in output
     assert not (fake_phone["home"] / ".config" / "remote-harness-mcp").exists()
+    assert not (fake_phone["prefix"] / "var" / "service").exists()
 
 
 @needs_bash

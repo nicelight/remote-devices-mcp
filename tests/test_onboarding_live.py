@@ -93,6 +93,13 @@ def test_real_pair_two_agents_commands_and_revocation(live_gateway):
                 ob.request_json(base,'/mcp?user='+configs[1-index]['MESH_USER'],
                     data={'jsonrpc':'2.0','id':1,'method':'tools/list'},
                     headers={'Authorization':'Bearer '+config['MESH_LINK_KEY']})
+        node = configs[0]
+        rotated = ob.request_json(base, '/v1/devices/' + node['MESH_USER'] + '/rotate', data={},
+                                  headers={'Authorization': 'Bearer ' + node['MESH_TOKEN']})
+        with pytest.raises(ob.OnboardingError, match='/account'):
+            ob.verify_device(base, node, connector=True, timeout=2)
+        node['MESH_LINK_KEY'] = rotated['link_key']
+        assert 'NODE REACHABLE' in ob.verify_device(base, node, connector=True, expected_version=ob.__version__)
         ob.request_json(base,'/v1/devices/'+configs[0]['MESH_USER']+'/revoke',data={},
             headers={'Authorization':'Bearer '+configs[0]['MESH_TOKEN']})
         with pytest.raises(ob.OnboardingError,match='401'):

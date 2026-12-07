@@ -1809,14 +1809,25 @@ def _tool_list_dir(args: Dict[str, Any]) -> Dict[str, Any]:
 # Tool 4: bash_exec
 # ---------------------------------------------------------------------------
 
-def _run_bash(command: str, timeout: int) -> Tuple[str, str, int, float]:
+def _command_cwd(requested: Optional[str]) -> str:
+    if requested is None:
+        return _WORKSPACE if os.path.isdir(_WORKSPACE) else os.getcwd()
+    if not isinstance(requested, str) or not requested.strip():
+        raise ValueError("cwd must be a nonempty directory path")
+    cwd = _resolve(requested)
+    if not os.path.isdir(cwd):
+        raise ValueError("cwd is not a directory: %s" % cwd)
+    return cwd
+
+
+def _run_bash(command: str, timeout: int, cwd: str) -> Tuple[str, str, int, float]:
     started = time.time()
     try:
         # Bytes, not text: the child's encoding is discovered with
         # _decode_output() instead of assumed from the locale (see above).
         proc = subprocess.run(
             _shell_argv(command),
-            cwd=_WORKSPACE if os.path.isdir(_WORKSPACE) else None,
+            cwd=cwd,
             stdin=subprocess.DEVNULL,
             capture_output=True,
             timeout=timeout,
@@ -1837,8 +1848,6 @@ def _run_bash(command: str, timeout: int) -> Tuple[str, str, int, float]:
             "run_job instead of bash_exec.%s" % (timeout, _background_hint())
         )
         return out, err, 124, round(time.time() - started, 3)
-    except Exception as exc:
-        return "", str(exc), 1, round(time.time() - started, 3)
 
 
 def _background_hint() -> str:
@@ -1856,7 +1865,8 @@ def _tool_bash_exec(args: Dict[str, Any]) -> Dict[str, Any]:
     max_chars = _max_chars(args.get("max_chars"))
     cursor = max(0, _safe_int(args.get("cursor"), 0))
 
-    stdout_raw, stderr_raw, exit_code, duration = _run_bash(command, timeout)
+    cwd = _command_cwd(args.get("cwd"))
+    stdout_raw, stderr_raw, exit_code, duration = _run_bash(command, timeout, cwd)
     out = _sanitize_output(stdout_raw)
     err = _sanitize_output(stderr_raw)
 
@@ -1881,6 +1891,7 @@ def _tool_bash_exec(args: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "stdout": stdout_part,
         "stderr": stderr_part,
+        "cwd": cwd,
         "exit_code": exit_code,
         "duration": duration,
         "truncated": next_cursor is not None,
@@ -2563,13 +2574,7 @@ def _tool_run_job(args: Dict[str, Any]) -> Dict[str, Any]:
         if len(_running_jobs()) >= MAX_RUNNING_JOBS:
             return {"error": "too many running jobs (limit %d)" % MAX_RUNNING_JOBS}
 
-        cwd = None
-        if args.get("cwd"):
-            cwd = _resolve(args.get("cwd"))
-            if not os.path.isdir(cwd):
-                return {"error": "cwd is not a directory: %s" % cwd}
-        if cwd is None:
-            cwd = _WORKSPACE if os.path.isdir(_WORKSPACE) else None
+        cwd = _command_cwd(args.get("cwd"))
 
         job_id = uuid.uuid4().hex
         job_dir = _job_dir(job_id)
@@ -2652,6 +2657,7 @@ def _tool_run_job(args: Dict[str, Any]) -> Dict[str, Any]:
             "pid": proc.pid,
             "pid_start": meta.get("pid_start"),
             "command": command,
+            "cwd": cwd,
             "started_at": started_at,
         }
         if wake_lock is not None:
@@ -2725,6 +2731,7 @@ def _tool_job_output(args: Dict[str, Any]) -> Dict[str, Any]:
 
         return {
             "status": meta.get("status", "running"),
+            "cwd": meta.get("cwd"),
             "exit_code": meta.get("exit_code"),
             "stdout": stdout_part,
             "stderr": stderr_part,

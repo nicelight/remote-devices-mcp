@@ -127,6 +127,7 @@ SYSTEM_TOOLS: List[Dict[str, Any]] = [
         "inputSchema": _schema(
             {
                 "command": {"type": "string", "description": "Shell command to execute."},
+                "cwd": {"type": "string", "description": "Launch directory (default workspace); relative paths resolve against the workspace."},
                 "timeout_sec": {"type": "integer", "description": "Timeout in seconds (1-120, default 25)."},
                 "max_chars": {"type": "integer", "description": "Maximum characters per response."},
                 "cursor": {"type": "integer", "description": "Character offset to continue from."},

@@ -103,6 +103,8 @@ def test_only_selected_live_owner_receives_work(monkeypatch):
         assert other.mutations == owner.mutations == []
         accepted = await adapter.call("codex_send", dict(target, text="act"))
         assert accepted["accepted"] and accepted["turn_id"] == "active-turn"
+        assert accepted["cwd"] == "/project"
+        assert (await adapter.call("codex_history", target))["cwd"] == "/project"
         assert owner.mutations == ["turn/start"]
         assert "error" in await adapter.call("codex_send", dict(target, text="again"))
         assert "error" in await adapter.call("codex_interrupt", dict(target, turn_id="stale"))
@@ -151,6 +153,7 @@ def test_visible_conflict_or_approval_does_not_start_work(monkeypatch):
         owner.flags = ["waitingOnApproval"]
         status = await adapter.call("codex_status", target)
         assert "waitingOnApproval" in status["status"]["activeFlags"]
+        assert status["cwd"] == "/project"
         assert "error" in await adapter.call("codex_send", dict(target, text="do not start"))
         assert owner.mutations == other.mutations == []
     asyncio.run(two_instances(monkeypatch, scenario))

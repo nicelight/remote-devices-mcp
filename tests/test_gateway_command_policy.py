@@ -218,6 +218,8 @@ def test_system_paths_are_recognised(path, expected):
     ("bash_exec", {"command": "echo x > /etc/motd"}),
     ("run_job", {"command": "npm install"}),
     ("run_job", {"command": "sudo apt-get upgrade -y"}),
+    ("bash_exec", {"command": "touch config", "cwd": "/etc"}),
+    ("run_job", {"command": "echo data > config", "cwd": "/etc"}),
 ])
 def test_gated_commands_never_reach_the_node(tmp_path, monkeypatch, tool, args):
     text, is_error, relay = _call_tool(tmp_path, monkeypatch, tool, args, {"stdout": "should not run"})
@@ -297,16 +299,18 @@ def test_system_write_runs_through_the_node_write_file(tmp_path, monkeypatch):
 
 def test_system_change_runs_foreground_through_bash_exec(tmp_path, monkeypatch):
     text, is_error, relay = _call_tool(
-        tmp_path, monkeypatch, "system_change", {"command": "apt-get install -y nginx"},
-        {"stdout": "installed", "stderr": "", "exit_code": 0})
+        tmp_path, monkeypatch, "system_change", {"command": "apt-get install -y nginx", "cwd": "/srv/app"},
+        {"stdout": "installed", "stderr": "", "exit_code": 0, "cwd": "/srv/app"})
 
     assert is_error is False
     assert "installed" in text
+    assert "Launch cwd: /srv/app" in text
     assert len(relay.calls) == 1
     user, name, args = relay.calls[0]
     assert user == NODE
     assert name == "bash_exec", "system_change must reuse the node's existing tool"
     assert args["command"] == "apt-get install -y nginx"
+    assert args["cwd"] == "/srv/app"
     assert "background" not in args
 
 
@@ -323,10 +327,11 @@ def test_system_change_background_uses_the_job_runner(tmp_path, monkeypatch):
         tmp_path, monkeypatch, "system_change",
         {"command": "npm install", "background": True, "cwd": "/srv/app",
          "timeout_sec": 300, "max_chars": 10, "cursor": 5},
-        {"job_id": "abc123", "pid": 42, "command": "npm install"})
+        {"job_id": "abc123", "pid": 42, "command": "npm install", "cwd": "/srv/app"})
 
     assert is_error is False
     assert "abc123" in text
+    assert "Launch cwd: /srv/app" in text
     assert "job_output" in text
     user, name, args = relay.calls[0]
     assert name == "run_job"

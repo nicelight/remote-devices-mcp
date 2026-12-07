@@ -89,6 +89,9 @@ def test_real_pair_two_agents_commands_and_revocation(live_gateway):
                     data={'jsonrpc':'2.0','id':7,'method':'tools/call','params':{'name':tool,'arguments':args}},
                     headers={'Authorization':'Bearer '+config['MESH_LINK_KEY']})['result']
                 assert not result['isError'],result
+                if method == 'bash_exec':
+                    assert result['content'][0]['text'].splitlines() == [
+                        f'Launch cwd: {tmp / f"node{index}"}', f'node-{index}']
             with pytest.raises(ob.OnboardingError,match='401'):
                 ob.request_json(base,'/mcp?user='+configs[1-index]['MESH_USER'],
                     data={'jsonrpc':'2.0','id':1,'method':'tools/list'},

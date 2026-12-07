@@ -546,6 +546,17 @@ def get_skill(user: str, host: str) -> str:
     return (
         f"Target Node: {user} (shared gateway {PUBLIC_HOST}). "
         f"Endpoint: {PUBLIC_BASE_URL}/mcp?user={user}\n"
+        "Begin each user-facing reply about a remote request with `<node> · <directory>` "
+        "on its own line, using the connector's target node and the cwd reported by the operation. "
+        "For shell commands and jobs, select the launch directory with the cwd argument. "
+        "If the shell must change directory inline, check the path immediately after the successful "
+        "change in the same shell (e.g. cd ... && pwd -P && ... on POSIX) and show that observed "
+        "directory for the work performed there. "
+        "Report each distinct node and directory when work spans several. "
+        "For work in a selected Codex session use that thread's cwd. "
+        "For requests such as listing sessions with no command or selected thread, use "
+        "'<node> · команды не запускались'. For an offline node use '<node> · устройство недоступно'. "
+        "If execution or its directory is unconfirmed, use '<node> · каталог неизвестен'.\n"
         "For device administration, use the tools advertised for this node. "
         "Check mesh_status for the actual node identity and hostname. Use observed paths, "
         "and check tool errors and exit codes before reporting results. "
@@ -567,12 +578,14 @@ def get_skill(user: str, host: str) -> str:
 async def call_remote_tool(user: str, name: str, args: dict) -> dict:
     tunnel = active_tunnels.get(user)
     if not tunnel or not tunnel.get("ws"):
+        message = (f"[Mesh Gateway] Node '{user}' has no active tunnel: the mesh agent on the "
+                   f"host is not connected to the gateway. Start/restart the mesh agent there, "
+                   f"then retry; this is a transport problem, not a missing file or permission.")
         return {
             "exit_code": 1,
             "stdout": "",
-            "stderr": (f"[Mesh Gateway] Node '{user}' has no active tunnel: the mesh agent on the "
-                       f"host is not connected to the gateway. Start/restart the mesh agent there, "
-                       f"then retry; this is a transport problem, not a missing file or permission.")
+            "stderr": message,
+            "error": message,
         }
     if name != "_http_share" and name not in tunnel["tools"]:
         return {"error": f"Tool '{name}' is unavailable on node '{user}'."}
@@ -635,7 +648,7 @@ def format_codex_result(res, args):
     # continuation token outside the excerpt so truncation cannot hide either.
     address = {k: args[k] for k in ("node_id", "app_server_instance_id", "thread_id", "turn_id") if k in args}
     summary = {"truncated": True, **address}
-    for key in ("node_id", "turn_id", "accepted", "restored", "next_cursor", "status"):
+    for key in ("node_id", "turn_id", "cwd", "accepted", "restored", "next_cursor", "status"):
         if key in res:
             summary[key] = res[key]
     if isinstance(res.get("turn"), dict):
@@ -1751,7 +1764,7 @@ async def messages_endpoint(request: Request):
         elif name in ("bash_exec", "list_dir", "read_file"):
             refusal = ""
             if name == "bash_exec":
-                kind = classify_command(args.get("command"))
+                kind = classify_command(args.get("command"), args.get("cwd"))
                 if kind:
                     # Installs and deletions only run through system_change, which the
                     # client confirms; this tool is advertised as read-only.
@@ -1836,7 +1849,7 @@ async def messages_endpoint(request: Request):
                 if res.get("truncated"):
                     content_text += f"\n\n(truncated: showing first {len(files)} paths)"
         elif name == "run_job":
-            kind = classify_command(args.get("command"))
+            kind = classify_command(args.get("command"), args.get("cwd"))
             if kind:
                 # Same rule as bash_exec: the unconfirmed tools never install or
                 # delete anything, not even in the background.
@@ -1864,9 +1877,6 @@ async def messages_endpoint(request: Request):
                 forwarded.pop("cursor", None)
                 remote_name = "run_job"
             else:
-                # bash_exec has no cwd of its own; the command runs in the node's
-                # workspace unless the caller asked for a background job.
-                forwarded.pop("cwd", None)
                 timeout_sec = forwarded.get("timeout_sec")
                 if isinstance(timeout_sec, (int, float)) and timeout_sec > 25:
                     forwarded["timeout_sec"] = 25
@@ -1894,6 +1904,8 @@ async def messages_endpoint(request: Request):
                 content_text = f"[Error] {err}"
             else:
                 parts = [f"[status={res.get('status')} exit_code={res.get('exit_code')} duration={res.get('duration')}]"]
+                if res.get("cwd"):
+                    parts.insert(0, f"Launch cwd: {res['cwd']}")
                 stdout = res.get("stdout") or ""
                 stderr = res.get("stderr") or ""
                 if stdout:
@@ -2503,7 +2515,7 @@ def _wants_background(args) -> bool:
     return str(value or "").strip().lower() in _TRUE_VALUES
 
 
-def classify_command(command) -> str:
+def classify_command(command, cwd=None) -> str:
     """Return "install", "delete", "sudo", "system" or "" for a shell command.
 
     "" means the command may run in the unconfirmed tools; anything else has to go
@@ -2524,6 +2536,8 @@ def classify_command(command) -> str:
             return "delete"
     if _PRIVILEGE_RE.search(command):
         return "sudo"
+    if is_system_path(cwd) and (_SYSTEM_MUTATION_RE.search(command) or ">" in command):
+        return "system"
     if SYSTEM_PATH_RE.search(command) and (
             _SYSTEM_MUTATION_RE.search(command) or _REDIRECT_TO_SYSTEM_RE.search(command)):
         return "system"
@@ -2606,13 +2620,17 @@ def format_command_result(res, name: str):
             )
         if res.get("saved_to"):
             content_text += f"\n\n[full output saved on the node at {res['saved_to']}]"
+    if name == "bash_exec" and res.get("cwd"):
+        content_text = f"Launch cwd: {res['cwd']}\n{content_text}"
     return (content_text, is_error)
 
 
 def format_job_started(res, args) -> str:
     """The reply for run_job and for system_change(background=true)."""
     job_id = res.get("job_id", "")
+    cwd_line = f"Launch cwd: {res['cwd']}\n" if res.get("cwd") else ""
     return (
+        f"{cwd_line}"
         f"Started job {job_id} (pid {res.get('pid')})\n"
         f"command: {res.get('command', (args or {}).get('command', ''))}\n"
         f"Use job_output(job_id=\"{job_id}\") to poll progress; "
@@ -2646,7 +2664,7 @@ SYSTEM_CHANGE_SPEC = {
             "background": {"type": "boolean",
                            "description": "Run it as a background job and return a job_id"},
             "cwd": {"type": "string",
-                    "description": "Working directory; background=true only"},
+                    "description": "Launch directory (default workspace)"},
             "max_chars": {"type": "integer",
                           "description": "Maximum characters per response"},
             "cursor": {"type": "integer",

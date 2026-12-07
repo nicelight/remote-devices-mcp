@@ -331,7 +331,7 @@ class CodexAdapter:
             else:
                 await submit("turn/interrupt", {**params, "turnId": expected})
                 turn_id = expected
-        return {"accepted": True, "turn_id": turn_id, "restored": restored}
+        return {"accepted": True, "turn_id": turn_id, "restored": restored, "cwd": thread.get("cwd")}
 
     async def call(self, tool, arguments, *, deadline=None):
         try:
@@ -358,10 +358,11 @@ class CodexAdapter:
                     return await self._write(tool, arguments, endpoint, thread_id, deadline)
                 thread = await _read(endpoint, thread_id)
                 if tool == "codex_history":
-                    return await _history(endpoint, thread, arguments)
+                    page = await _history(endpoint, thread, arguments)
+                    return {**page, "cwd": thread.get("cwd")}
                 if tool == "codex_status":
                     turn = await _turn(endpoint, thread, arguments.get("turn_id"))
-                    return {"status": thread["status"], "turn": turn}
+                    return {"status": thread["status"], "turn": turn, "cwd": thread.get("cwd")}
                 raise CodexError("Unknown Codex tool")
         except (CodexError, ValueError, KeyError, TypeError) as exc:
             return {"error": str(exc)}

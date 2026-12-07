@@ -1532,7 +1532,7 @@ if [ -n "$SSH_TARGET" ]; then
         REMOTE_DOMAIN_ARG=" --domain=$GATEWAY"
     fi
     $SSH_BIN -p "$SSH_PORT" "$SSH_TARGET" "cd ~/remote-harness-mcp && bash install.sh --quick --lang=$LANG_CHOICE$REMOTE_DOMAIN_ARG"
-    exit 0
+    exit $?
 fi
 
 # Interactive Menu if no mode is specified and not in quick mode
@@ -2067,6 +2067,32 @@ elif [ "$IS_TERMUX" = true ]; then
     # Android: the tunnel node is supervised by runit inside Termux, and the
     # Termux:Boot entry brings it back after a reboot - see configure_termux_node.
     configure_termux_node "rhm-agent" "core.agent" "" "$CONFIG_FILE"
+elif [ "$(uname -s)" = "Linux" ] && [ "$EUID" -eq 0 ]; then
+    install -d -m 0700 "$HOME/remote-harness-workspace" || exit 1
+    cat << EOF > /etc/systemd/system/rhm-node.service || exit 1
+[Unit]
+Description=Remote Harness MCP VPS node (root)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=root
+Group=root
+Environment=MESH_WORKSPACE=$HOME/remote-harness-workspace
+EnvironmentFile=$CONFIG_FILE
+WorkingDirectory=$SCRIPT_DIR
+ExecStart=$PYTHON_BIN -m core.agent
+Restart=always
+RestartSec=3
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload || exit 1
+    systemctl enable rhm-node.service || exit 1
+    systemctl restart rhm-node.service || exit 1
 else
     USER_SYSTEMD_DIR="$HOME/.config/systemd/user"
     mkdir -p "$USER_SYSTEMD_DIR"

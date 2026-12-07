@@ -522,6 +522,23 @@ def _wait_status(job_id, timeout=10.0):
     return output
 
 
+@pytest.mark.parametrize("tool", ["bash_exec", "run_job"])
+def test_command_cwd_is_the_actual_child_directory(tmp_path, tool):
+    project = tmp_path / "project space"
+    project.mkdir()
+    command = py_command("import os; print(os.getcwd())")
+    for options, expected in [({}, tmp_path), ({"cwd": project.name}, project)]:
+        result = mcp_tools.call_tool(tool, {"command": command, **options})
+        assert result["cwd"] == str(expected.resolve())
+        if tool == "run_job":
+            result = mcp_tools.call_tool("job_output", {"job_id": result["job_id"], "wait_ms": 5000})
+            assert result["cwd"] == str(expected.resolve())
+        assert result["stdout"].strip() == result["cwd"]
+    failed = mcp_tools.call_tool(tool, {"command": command, "cwd": "missing"})
+    assert "cwd is not a directory" in failed["error"]
+    assert "cwd" not in failed
+
+
 def test_run_job_fast_output_is_not_lost():
     started = mcp_tools.call_tool("run_job", {"command": "echo fast-line"})
     output = mcp_tools.call_tool("job_output", {"job_id": started["job_id"], "wait_ms": 5000})
